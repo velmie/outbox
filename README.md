@@ -526,8 +526,8 @@ and `INSERT` on the target table/schema. Retention additionally needs `DROP` and
 without `Retention`, those two privileges are not used.
 
 Use one stable lock name for the same operation and table across all instances. `LockName` and `-lock-name` must contain
-1-64 valid UTF-8 characters. The default is `outbox:partitions:<table>`; set a shorter explicit name when a qualified
-table name would make the default too long.
+1-64 valid UTF-8 characters. The default is `outbox:partitions:<schema>.<table>`. When that is over 64 characters, a hash
+replaces `<schema>.<table>`.
 
 Behavior overview:
 
@@ -744,8 +744,8 @@ go run . \
 ```
 
 Cleanup requires a positive `-retention`. A zero `-limit` uses 10000 rows per batch. The cleanup identity needs
-`SELECT` and `DELETE`, but no DDL privileges. Its default lock name is `outbox:cleanup:<table>` and follows the same
-1-64 character rule as partition maintenance.
+`SELECT` and `DELETE`, but no DDL privileges. Its default lock name is `outbox:cleanup:<schema>.<table>` and follows the
+same rules as partition maintenance.
 
 ## Polling query (MySQL 8.0+)
 

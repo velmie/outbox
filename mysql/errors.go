@@ -28,7 +28,7 @@ var (
 	// ErrPartitionRetentionInvalid is returned when retention is negative.
 	ErrPartitionRetentionInvalid = errors.New("outbox mysql: partition retention must be non-negative")
 	// ErrPartitionSchemaRequired is returned when the database name cannot be resolved.
-	ErrPartitionSchemaRequired = errors.New("outbox mysql: database name is required for partition maintenance")
+	ErrPartitionSchemaRequired = errors.New("outbox mysql: database name is required for table maintenance")
 	// ErrPartitionDescriptionInvalid is returned when partition description cannot be parsed.
 	ErrPartitionDescriptionInvalid = errors.New("outbox mysql: invalid partition description")
 	// ErrPartitionNameConflict is returned when a generated partition name already exists.

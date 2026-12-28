@@ -45,7 +45,8 @@ type PartitionMaintainerConfig struct {
 	Lookahead time.Duration
 	// CheckEvery is the interval between partition checks.
 	CheckEvery time.Duration
-	// LockName is the 1-to-64-character advisory lock name. Defaults to outbox:partitions:<table>.
+	// LockName is the 1-to-64-character advisory lock name. Defaults to outbox:partitions:<schema>.<table>,
+	// with a hash instead of <schema>.<table> when the name would be too long.
 	LockName string
 	// Retention drops terminal-only partitions older than now-retention (0 disables dropping).
 	Retention time.Duration
@@ -108,11 +109,10 @@ func NewPartitionMaintainer(db *sql.DB, cfg PartitionMaintainerConfig) (*Partiti
 			cfg.Lookahead = defaultPartitionLookaheadMonth
 		}
 	}
-	if cfg.LockName == "" {
-		cfg.LockName = defaultPartitionLockPrefix + cfg.Table
-	}
-	if err := validateNamedLockName(cfg.LockName); err != nil {
-		return nil, err
+	if cfg.LockName != "" {
+		if err := validateNamedLockName(cfg.LockName); err != nil {
+			return nil, err
+		}
 	}
 	if cfg.Retention < 0 {
 		return nil, ErrPartitionRetentionInvalid
@@ -166,8 +166,18 @@ func (m *PartitionMaintainer) Ensure(ctx context.Context) (err error) {
 	}
 	defer conn.Close()
 
+	stage = "resolve_schema"
+	schema, table, err := resolveSchemaTable(ctx, conn, m.cfg.Table)
+	if err != nil {
+		return err
+	}
+
 	stage = maintenanceStageAcquireLock
-	locked, err := tryNamedLock(ctx, conn, m.cfg.LockName)
+	lockName := m.cfg.LockName
+	if lockName == "" {
+		lockName = defaultNamedLockName(defaultPartitionLockPrefix, schema, table)
+	}
+	locked, err := tryNamedLock(ctx, conn, lockName)
 	if err != nil {
 		return err
 	}
@@ -177,7 +187,7 @@ func (m *PartitionMaintainer) Ensure(ctx context.Context) (err error) {
 		return nil
 	}
 	defer func() {
-		releaseErr := releaseNamedLock(ctx, conn, m.cfg.LockName)
+		releaseErr := releaseNamedLock(ctx, conn, lockName)
 		if releaseErr != nil {
 			if err != nil {
 				stage = maintenanceStageOperationAndRelease
@@ -187,12 +197,6 @@ func (m *PartitionMaintainer) Ensure(ctx context.Context) (err error) {
 		}
 		err = errors.Join(err, releaseErr)
 	}()
-
-	stage = "resolve_schema"
-	schema, table, err := resolveSchemaTable(ctx, conn, m.cfg.Table)
-	if err != nil {
-		return err
-	}
 
 	stage = "inspect"
 	info, err := loadPartitions(ctx, conn, schema, table)

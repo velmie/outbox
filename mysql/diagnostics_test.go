@@ -344,6 +344,8 @@ func (c *maintenanceConn) QueryContext(ctx context.Context, q string, _ []driver
 			return nil, c.releaseErr
 		}
 		return &maintenanceRows{values: [][]driver.Value{{int64(1)}}}, nil
+	case strings.Contains(q, "DATABASE()"):
+		return &maintenanceRows{values: [][]driver.Value{{"app"}}}, nil
 	default:
 		if c.opErr != nil {
 			return nil, c.opErr

@@ -21,9 +21,6 @@ func TestNewCleanupMaintainerDefaults(t *testing.T) {
 	if maintainer.cfg.Limit != defaultCleanupLimit {
 		t.Fatalf("expected default limit")
 	}
-	if maintainer.cfg.LockName == "" {
-		t.Fatalf("expected lock name")
-	}
 }
 
 func TestNewCleanupMaintainerValidation(t *testing.T) {

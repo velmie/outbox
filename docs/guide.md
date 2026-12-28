@@ -350,8 +350,8 @@ Permissions required:
 - `GET_LOCK` and `RELEASE_LOCK` are built-in MySQL functions and need no additional grant.
 
 Use one stable `LockName` across instances for the same operation and table. It must contain 1-64 valid UTF-8
-characters. The default is `outbox:partitions:<table>`; set a shorter explicit name when a qualified table name would
-make the default too long. A pass is skipped when another session owns the same named lock.
+characters. The default is `outbox:partitions:<schema>.<table>`. When that is over 64 characters, a hash replaces
+`<schema>.<table>`. A pass is skipped when another session owns the same named lock.
 
 Operational note: retention briefly blocks reads and writes while it verifies and drops eligible partitions, so keep
 `CheckEvery` reasonably large (hourly/daily) and batch changes.
@@ -482,7 +482,8 @@ go run . \
 
 Cleanup requires a positive `Retention` or `-retention`. A zero `Limit` or `-limit` uses 10000 rows per batch. The
 cleanup identity needs `SELECT` and `DELETE`, but no DDL privileges. Use one stable 1-64 character lock name across
-instances; the default is `outbox:cleanup:<table>`. A pass is skipped while another session owns that name.
+instances; the default is `outbox:cleanup:<schema>.<table>`, shortened with a hash in the same way. A pass is skipped
+while another session owns that name.
 
 Operational note: batched deletes can still create I/O and undo pressure. For large tables, prefer partitioning or schedule cleanup during off-peak hours.
 

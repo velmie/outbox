@@ -56,7 +56,8 @@ type CleanupMaintainerConfig struct {
 	DrainTimeout time.Duration
 	// IncludeDead removes dead rows in addition to processed rows.
 	IncludeDead bool
-	// LockName is the 1-to-64-character advisory lock name. Defaults to outbox:cleanup:<table>.
+	// LockName is the 1-to-64-character advisory lock name. Defaults to outbox:cleanup:<schema>.<table>,
+	// with a hash instead of <schema>.<table> when the name would be too long.
 	LockName string
 	// Clock overrides time source (useful for tests).
 	Clock outbox.Clock
@@ -116,11 +117,10 @@ func NewCleanupMaintainer(db *sql.DB, cfg CleanupMaintainerConfig) (*CleanupMain
 		return nil, err
 	}
 	cfg.Table = store.table
-	if cfg.LockName == "" {
-		cfg.LockName = defaultCleanupLockPrefix + cfg.Table
-	}
-	if err := validateNamedLockName(cfg.LockName); err != nil {
-		return nil, err
+	if cfg.LockName != "" {
+		if err := validateNamedLockName(cfg.LockName); err != nil {
+			return nil, err
+		}
 	}
 
 	return &CleanupMaintainer{store: store, cfg: cfg}, nil
@@ -184,7 +184,11 @@ func (m *CleanupMaintainer) Ensure(ctx context.Context) (result CleanupResult, e
 	defer conn.Close()
 
 	stage = maintenanceStageAcquireLock
-	locked, err := tryNamedLock(ctx, conn, m.cfg.LockName)
+	lockName, err := m.lockName(ctx, conn)
+	if err != nil {
+		return CleanupResult{}, err
+	}
+	locked, err := tryNamedLock(ctx, conn, lockName)
 	if err != nil {
 		return CleanupResult{}, err
 	}
@@ -194,7 +198,7 @@ func (m *CleanupMaintainer) Ensure(ctx context.Context) (result CleanupResult, e
 		return CleanupResult{}, nil
 	}
 	defer func() {
-		releaseErr = releaseNamedLock(ctx, conn, m.cfg.LockName)
+		releaseErr = releaseNamedLock(ctx, conn, lockName)
 		if releaseErr != nil {
 			if err != nil {
 				stage = maintenanceStageOperationAndRelease
@@ -230,6 +234,18 @@ func (m *CleanupMaintainer) Ensure(ctx context.Context) (result CleanupResult, e
 			return result, nil
 		}
 	}
+}
+
+func (m *CleanupMaintainer) lockName(ctx context.Context, conn *sql.Conn) (string, error) {
+	if m.cfg.LockName != "" {
+		return m.cfg.LockName, nil
+	}
+	schema, table, err := resolveSchemaTable(ctx, conn, m.cfg.Table)
+	if err != nil {
+		return "", err
+	}
+
+	return defaultNamedLockName(defaultCleanupLockPrefix, schema, table), nil
 }
 
 // cleanupCanceled reports whether the pass ended only because the caller canceled ctx.
