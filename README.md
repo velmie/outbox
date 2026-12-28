@@ -308,8 +308,14 @@ _ = count
 Check the affected records before deciding whether to run the operation again. Requeued deliveries can
 be delivered more than once, with the same ID.
 
-The `outbox-requeue` command runs one batch and prints the affected count. Set `OUTBOX_DSN` through a
-protected environment or secret manager. For example:
+The `outbox-requeue` command runs one batch and prints the affected count. The commands are a separate module,
+`github.com/velmie/outbox/cmd`, and its version can differ from the library version:
+
+```sh
+go install github.com/velmie/outbox/cmd/outbox-requeue@latest
+```
+
+Set `OUTBOX_DSN` through a protected environment or secret manager. For example:
 
 ```sh
 outbox-requeue -table outbox -aggregate-type endpoint-a -event-type delivery -limit 100 -retry-scheduling
