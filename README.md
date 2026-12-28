@@ -903,6 +903,7 @@ Reproduce: [docs/benchmarks.md](docs/benchmarks.md).
 The [delivery queue example](examples/delivery/README.md) exercises JetStream admission, MySQL, and HTTP
 delivery against test-owned dependencies.
 
+See [docs/release-v0.8.0.md](docs/release-v0.8.0.md) for the v0.8.0 release notes.
 See [docs/release-v0.7.0.md](docs/release-v0.7.0.md) for the v0.7.0 release notes.
 See [docs/guide.md](docs/guide.md) for architecture, tuning, failure handling, cleanup, and extension notes.
 See [docs/benchmarks.md](docs/benchmarks.md) for the research harness and plotting workflow.
