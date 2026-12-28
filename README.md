@@ -665,7 +665,8 @@ func main() {
 `Cleanup` returns confirmed deletion counts even when a later step fails. Processed rows are deleted first,
 then optional dead rows use the remaining shared limit. The two DELETEs are separate autocommitted operations,
 so a dead-row failure does not roll back processed deletions. A failed DELETE or `RowsAffected` call contributes
-no count for that statement. With an error, a zero count does not prove that no rows were deleted.
+no count for that statement. With an error, a zero count does not prove that no rows were deleted. The DELETEs run
+in `READ COMMITTED`, so new events do not wait for them.
 
 For automation, run the embedded maintainer or the CLI:
 

@@ -72,10 +72,16 @@ type CleanupMaintainer struct {
 
 // Cleanup removes processed rows (and optionally dead rows) older than opts.Before.
 // It executes processed and dead DELETEs as separate autocommitted operations,
-// in that order, sharing opts.Limit. It does not wrap them in a transaction.
+// in that order, sharing opts.Limit. Both run in READ COMMITTED and do not block new events.
 // On error, the result retains counts confirmed by earlier successful DELETEs.
 func (s *Store) Cleanup(ctx context.Context, opts CleanupOptions) (CleanupResult, error) {
-	return s.cleanup(ctx, s.db, opts)
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return CleanupResult{}, fmt.Errorf("outbox mysql: cleanup conn failed: %w", err)
+	}
+	defer conn.Close()
+
+	return s.cleanup(ctx, conn, opts)
 }
 
 // NewCleanupMaintainer creates a new cleanup maintainer with defaults applied.
@@ -233,10 +239,10 @@ func cleanupCanceled(ctx context.Context, err, releaseErr error) bool {
 		return false
 	}
 
-	return releaseErr == nil || errors.Is(releaseErr, driver.ErrBadConn)
+	return releaseErr == nil || errors.Is(releaseErr, driver.ErrBadConn) || errors.Is(releaseErr, sql.ErrConnDone)
 }
 
-func (s *Store) cleanup(ctx context.Context, exec Executor, opts CleanupOptions) (CleanupResult, error) {
+func (s *Store) cleanup(ctx context.Context, conn *sql.Conn, opts CleanupOptions) (CleanupResult, error) {
 	if opts.Before.IsZero() {
 		return CleanupResult{}, ErrCleanupBeforeRequired
 	}
@@ -249,7 +255,7 @@ func (s *Store) cleanup(ctx context.Context, exec Executor, opts CleanupOptions)
 	}
 
 	remaining := limit
-	processed, err := s.cleanupByStatus(ctx, exec, outbox.StatusProcessed, "processed_at", opts.Before, remaining)
+	processed, err := s.cleanupByStatus(ctx, conn, outbox.StatusProcessed, "processed_at", opts.Before, remaining)
 	if err != nil {
 		return CleanupResult{}, err
 	}
@@ -257,7 +263,7 @@ func (s *Store) cleanup(ctx context.Context, exec Executor, opts CleanupOptions)
 
 	var dead int64
 	if opts.IncludeDead && remaining > 0 {
-		dead, err = s.cleanupByStatus(ctx, exec, outbox.StatusDead, "updated_at", opts.Before, remaining)
+		dead, err = s.cleanupByStatus(ctx, conn, outbox.StatusDead, "updated_at", opts.Before, remaining)
 		if err != nil {
 			return CleanupResult{Processed: processed}, err
 		}
@@ -268,7 +274,7 @@ func (s *Store) cleanup(ctx context.Context, exec Executor, opts CleanupOptions)
 
 func (s *Store) cleanupByStatus(
 	ctx context.Context,
-	exec Executor,
+	conn *sql.Conn,
 	status outbox.Status,
 	tsColumn string,
 	before time.Time,
@@ -278,11 +284,11 @@ func (s *Store) cleanupByStatus(
 		return 0, nil
 	}
 
-	// #nosec G201 -- table and column names are internal and sanitized.
 	scope := ""
 	if s.cfg.AggregateType != "" {
 		scope = aggregateScopePredicate
 	}
+	// #nosec G201 -- table and column names are internal and sanitized.
 	query := fmt.Sprintf(
 		"DELETE FROM %s WHERE status = ? AND %s IS NOT NULL AND %s <= ?%s ORDER BY id LIMIT ?",
 		s.table,
@@ -292,7 +298,7 @@ func (s *Store) cleanupByStatus(
 	)
 	args := s.scopeArgs([]any{status, before})
 	args = append(args, limit)
-	res, err := exec.ExecContext(ctx, query, args...)
+	res, err := execReadCommitted(ctx, conn, query, args...)
 	if err != nil {
 		return 0, fmt.Errorf("outbox mysql: cleanup delete failed: %w", err)
 	}
@@ -302,4 +308,23 @@ func (s *Store) cleanupByStatus(
 	}
 
 	return affected, nil
+}
+
+// execReadCommitted runs one autocommitted statement in READ COMMITTED, so that it does not keep locks
+// on the rows it reads and leaves in place, or on the index gap that receives new rows.
+func execReadCommitted(ctx context.Context, conn *sql.Conn, query string, args ...any) (sql.Result, error) {
+	// The level applies to the next transaction only, which is the statement below.
+	if _, err := conn.ExecContext(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		return nil, fmt.Errorf("set isolation level: %w", err)
+	}
+	res, err := conn.ExecContext(ctx, query, args...)
+	if err == nil {
+		return res, nil
+	}
+	// A statement that did not start has not used the level. ROLLBACK resets it for the next user of conn.
+	if _, rollbackErr := conn.ExecContext(ctx, "ROLLBACK"); rollbackErr != nil {
+		discardConnection(conn)
+	}
+
+	return nil, err
 }

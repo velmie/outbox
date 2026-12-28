@@ -416,7 +416,7 @@ Always inspect `result` together with `err`. `Processed` and `Dead` contain only
 describe a partial cleanup when an error is returned. Cleanup executes the processed DELETE first and
 uses the remaining shared limit for the optional dead DELETE. These are separate autocommitted operations.
 If dead deletion fails, already confirmed processed deletions remain committed and are returned in
-`result.Processed` with the error.
+`result.Processed` with the error. The DELETEs run in `READ COMMITTED`, so new events do not wait for them.
 
 Each count is recorded only after its DELETE and `RowsAffected` both succeed. If either fails, the result
 does not infer a count for that statement. In particular, zero on an error path is not proof that the
@@ -484,7 +484,14 @@ Cleanup requires a positive `Retention` or `-retention`. A zero `Limit` or `-lim
 cleanup identity needs `SELECT` and `DELETE`, but no DDL privileges. Use one stable 1-64 character lock name across
 instances; the default is `outbox:cleanup:<table>`. A pass is skipped while another session owns that name.
 
-Operational note: batched deletes can still create I/O and undo pressure. For large tables, prefer partitioning or schedule cleanup during off-peak hours. If cleanup becomes slow, consider adding composite indexes for the cutoff columns (for example, `(status, processed_at)` or `(status, updated_at)`).
+Operational note: batched deletes can still create I/O and undo pressure. For large tables, prefer partitioning or schedule cleanup during off-peak hours.
+
+Without an index on the cutoff column, the last batch of a pass reads every retained processed row. If that read becomes
+too long, add an index through a migration, and another one on `(status, updated_at)` when `IncludeDead` is set:
+
+```sql
+ALTER TABLE outbox ADD INDEX idx_status_processed_at (status, processed_at);
+```
 
 The CLI uses the maintainer with its default single-batch behavior. Repeated batches with a pass budget are
 configured through the embedded maintainer.

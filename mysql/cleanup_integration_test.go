@@ -161,6 +161,119 @@ func TestStoreCleanupPartialResultIntegration(t *testing.T) {
 	require.Equal(t, mysql.CleanupResult{Processed: 1}, result)
 }
 
+func TestCleanupDoesNotBlockEnqueueIntegration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test disabled in short mode")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	container, db := startMySQLContainer(t, ctx)
+	t.Cleanup(func() { _ = db.Close(); _ = container.Terminate(context.Background()) })
+	setupSchema(t, ctx, db)
+	store, err := mysql.NewStore(db)
+	require.NoError(t, err)
+
+	for _, status := range []outbox.Status{outbox.StatusProcessed, outbox.StatusDead} {
+		t.Run(fmt.Sprintf("status %d", status), func(t *testing.T) {
+			_, err := db.ExecContext(ctx, "DELETE FROM outbox")
+			require.NoError(t, err)
+			insertEntries(t, ctx, db, store, []outbox.Entry{
+				validIntegrationEntry("retained"), validIntegrationEntry("retained"), validIntegrationEntry("expired"),
+			})
+			ids, err := fetchAllRecords(ctx, db)
+			require.NoError(t, err)
+			require.Len(t, ids, 3)
+			recent := time.Now().UTC()
+			old := recent.Add(-2 * time.Hour)
+			for i, at := range []*time.Time{&recent, &recent, &old} {
+				setStatus(t, ctx, db, ids[i], status, at, at)
+			}
+
+			// Hold the expired row, so cleanup stops there after reading the retained rows.
+			blocker, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+			require.NoError(t, err)
+			defer func() { _ = blocker.Rollback() }()
+			var id outbox.ID
+			require.NoError(t, blocker.QueryRowContext(ctx, "SELECT id FROM outbox WHERE id = ? FOR UPDATE", ids[2]).Scan(&id))
+
+			maintainer, err := mysql.NewCleanupMaintainer(db, mysql.CleanupMaintainerConfig{
+				Retention: time.Hour, Limit: 10, DrainTimeout: time.Minute, IncludeDead: true,
+			})
+			require.NoError(t, err)
+			var result mysql.CleanupResult
+			done := make(chan error, 1)
+			go func() {
+				var ensureErr error
+				result, ensureErr = maintainer.Ensure(ctx)
+				done <- ensureErr
+			}()
+			require.Eventually(t, func() bool {
+				var waits int
+				err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM performance_schema.data_lock_waits").Scan(&waits)
+
+				return err == nil && waits > 0
+			}, 10*time.Second, 10*time.Millisecond)
+
+			conn, err := db.Conn(ctx)
+			require.NoError(t, err)
+			defer conn.Close()
+			_, err = conn.ExecContext(ctx, "SET SESSION innodb_lock_wait_timeout = 1")
+			require.NoError(t, err)
+			_, err = store.Enqueue(ctx, conn, validIntegrationEntry("new"))
+			require.NoError(t, err)
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT id FROM outbox WHERE id = ? FOR UPDATE NOWAIT", ids[0]).Scan(&id))
+
+			require.NoError(t, blocker.Rollback())
+			require.NoError(t, waitForEnsure(t, done))
+			require.EqualValues(t, 1, result.Processed+result.Dead)
+			require.Equal(t, 2, countByStatus(t, ctx, db, status))
+			require.Equal(t, 1, countByStatus(t, ctx, db, outbox.StatusPending))
+		})
+	}
+}
+
+func TestCleanupUsesRetentionTimeForAnyIDIntegration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test disabled in short mode")
+	}
+	ctx := context.Background()
+	container, db := startMySQLContainer(t, ctx)
+	t.Cleanup(func() { _ = db.Close(); _ = container.Terminate(ctx) })
+	setupSchema(t, ctx, db)
+
+	now := time.Now().UTC()
+	old := now.Add(-2 * time.Hour)
+	for _, id := range []string{
+		"01000000-0000-7000-8000-000000000001", // UUIDv7 from the past
+		"7fffffff-ffff-7fff-8000-000000000001", // UUIDv7 from the future
+		"f47ac10b-58cc-4372-a567-0e02b2c3d479", // UUIDv4
+	} {
+		for _, status := range []outbox.Status{outbox.StatusProcessed, outbox.StatusDead} {
+			for i, at := range []time.Time{old, now} {
+				rowID := parseIntegrationID(t, id)
+				rowID[15] = byte(10*int(status) + 20 + i)
+				_, err := db.ExecContext(ctx,
+					`INSERT INTO outbox (id, aggregate_type, aggregate_id, event_type, payload, status, processed_at, updated_at)
+VALUES (?, 'order', ?, 'created', '{}', ?, ?, ?)`, rowID, fmt.Sprint(i), status, at, at)
+				require.NoError(t, err)
+			}
+		}
+	}
+
+	maintainer, err := mysql.NewCleanupMaintainer(db, mysql.CleanupMaintainerConfig{
+		Retention: time.Hour, Limit: 2, DrainTimeout: time.Minute, IncludeDead: true,
+	})
+	require.NoError(t, err)
+	result, err := maintainer.Ensure(ctx)
+	require.NoError(t, err)
+	require.Equal(t, mysql.CleanupResult{Processed: 3, Dead: 3}, result)
+	var retained int
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM outbox WHERE aggregate_id = '1'").Scan(&retained))
+	require.Equal(t, 6, retained)
+	require.Equal(t, 3, countByStatus(t, ctx, db, outbox.StatusProcessed))
+	require.Equal(t, 3, countByStatus(t, ctx, db, outbox.StatusDead))
+}
+
 func fetchAllRecords(ctx context.Context, db *sql.DB) ([]outbox.ID, error) {
 	rows, err := db.QueryContext(ctx, "SELECT id FROM outbox ORDER BY id ASC")
 	if err != nil {
