@@ -84,6 +84,17 @@ func TestStoreCleanupConfirmedResults(t *testing.T) {
 	}
 }
 
+func TestStoreCleanupValidatesOptionsBeforeConnecting(t *testing.T) {
+	db := sql.OpenDB(maintenanceConnector{})
+	store, err := mysql.NewStore(db)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	_, err = store.Cleanup(t.Context(), mysql.CleanupOptions{})
+	require.ErrorIs(t, err, mysql.ErrCleanupBeforeRequired)
+	_, err = store.Cleanup(t.Context(), mysql.CleanupOptions{Before: time.Now(), Limit: -1})
+	require.ErrorIs(t, err, mysql.ErrCleanupLimitInvalid)
+}
+
 func TestStoreCleanupCanceledBeforeDeleteDiscardsConnection(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

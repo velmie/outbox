@@ -73,6 +73,7 @@ func TestMaintenanceTerminalDiagnostics(t *testing.T) {
 
 func TestCleanupStoppedContextDiagnostics(t *testing.T) {
 	storageErr := errors.New("storage cause")
+	rollbackErr := errors.New("reset cause")
 	releaseErr := errors.New("release cause")
 	cancelContext := func(t *testing.T) (context.Context, func()) {
 		ctx, cancel := context.WithCancel(t.Context())
@@ -87,16 +88,33 @@ func TestCleanupStoppedContextDiagnostics(t *testing.T) {
 		return ctx, func() { <-ctx.Done() }
 	}
 	for _, tc := range []struct {
-		name              string
-		context           func(*testing.T) (context.Context, func())
-		opErr, releaseErr error
-		fullBatch         bool
-		event             string
+		name                           string
+		context                        func(*testing.T) (context.Context, func())
+		opErr, rollbackErr, releaseErr error
+		fullBatch                      bool
+		event                          string
+		causes                         []error
 	}{
 		{name: "canceled", context: cancelContext, event: "cleanup.canceled"},
+		{name: "canceled with closed connection", context: cancelContext, rollbackErr: driver.ErrBadConn, event: "cleanup.canceled"},
+		{
+			name: "canceled with rollback failure", context: cancelContext, rollbackErr: rollbackErr,
+			event: "cleanup.failed", causes: []error{context.Canceled, rollbackErr},
+		},
 		{name: "canceled between batches", context: cancelContext, fullBatch: true, event: "cleanup.canceled"},
 		{name: "canceled with release failure", context: cancelContext, fullBatch: true, releaseErr: releaseErr, event: "cleanup.failed"},
-		{name: "storage failure before cancellation", context: cancelContext, opErr: storageErr, event: "cleanup.failed"},
+		{
+			name: "storage failure before cancellation", context: cancelContext, opErr: storageErr,
+			event: "cleanup.failed", causes: []error{storageErr, context.Canceled},
+		},
+		{
+			name: "closed connection before cancellation", context: cancelContext, opErr: driver.ErrBadConn,
+			event: "cleanup.failed", causes: []error{driver.ErrBadConn},
+		},
+		{
+			name: "storage and rollback failure", context: liveContext, opErr: storageErr, rollbackErr: rollbackErr,
+			event: "cleanup.failed", causes: []error{storageErr, rollbackErr},
+		},
 		{name: "canceled by a dependency", context: liveContext, opErr: context.Canceled, event: "cleanup.failed"},
 		{name: "deadline exceeded", context: expireContext, event: "cleanup.failed"},
 	} {
@@ -104,7 +122,8 @@ func TestCleanupStoppedContextDiagnostics(t *testing.T) {
 			ctx, stop := tc.context(t)
 			logger := &maintenanceLogger{}
 			db := sql.OpenDB(maintenanceConnector{
-				releaseErr: tc.releaseErr,
+				rollbackErr: tc.rollbackErr,
+				releaseErr:  tc.releaseErr,
 				exec: func(ctx context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
 					stop()
 					if tc.fullBatch {
@@ -123,6 +142,9 @@ func TestCleanupStoppedContextDiagnostics(t *testing.T) {
 			require.NoError(t, err)
 			_, err = m.Ensure(ctx)
 			require.Error(t, err)
+			for _, cause := range tc.causes {
+				require.ErrorIs(t, err, cause)
+			}
 			require.Equal(t, []string{tc.event}, maintenanceEvents(logger))
 			require.Equal(t, map[string]string{"cleanup.canceled": "debug", "cleanup.failed": "warn"}[tc.event], logger.events[0]["level"])
 			require.Same(t, err, logger.events[0]["err"])
@@ -255,10 +277,10 @@ type maintenanceConnector struct {
 	// silent makes the statements that contain it wait until their context ends.
 	silent string
 
-	expand            bool
-	ddlErr            error
-	busy              bool
-	opErr, releaseErr error
+	expand                         bool
+	ddlErr                         error
+	busy                           bool
+	opErr, rollbackErr, releaseErr error
 }
 
 func (c maintenanceConnector) Connect(context.Context) (driver.Conn, error) {
@@ -304,6 +326,9 @@ func (c *maintenanceConn) Close() error {
 }
 func (*maintenanceConn) Begin() (driver.Tx, error) { return nil, errors.New("unexpected transaction") }
 func (c *maintenanceConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if query == "ROLLBACK" && c.rollbackErr != nil {
+		return nil, c.rollbackErr
+	}
 	if err := c.start(ctx, query); err != nil {
 		return nil, err
 	}

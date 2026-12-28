@@ -73,9 +73,20 @@ type CleanupMaintainer struct {
 
 // Cleanup removes processed rows (and optionally dead rows) older than opts.Before.
 // It executes processed and dead DELETEs as separate autocommitted operations,
-// in that order, sharing opts.Limit. Both run in READ COMMITTED and do not block new events.
+// in that order, sharing opts.Limit. Both run in READ COMMITTED and do not block new events,
+// except that an insert that reuses the DedupKey of a row being deleted can wait for the DELETE.
 // On error, the result retains counts confirmed by earlier successful DELETEs.
 func (s *Store) Cleanup(ctx context.Context, opts CleanupOptions) (CleanupResult, error) {
+	if opts.Before.IsZero() {
+		return CleanupResult{}, ErrCleanupBeforeRequired
+	}
+	if opts.Limit < 0 {
+		return CleanupResult{}, ErrCleanupLimitInvalid
+	}
+	if opts.Limit == 0 {
+		opts.Limit = defaultCleanupLimit
+	}
+
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return CleanupResult{}, fmt.Errorf("outbox mysql: cleanup conn failed: %w", err)
@@ -153,10 +164,9 @@ func (m *CleanupMaintainer) Ensure(ctx context.Context) (result CleanupResult, e
 	stage := maintenanceStageConnect
 	skipped := false
 	completed := false
-	var releaseErr error
 	defer func() {
 		switch {
-		case cleanupCanceled(ctx, err, releaseErr):
+		case errors.Is(ctx.Err(), context.Canceled) && endedByCancel(err):
 			m.cfg.Logger.Debug("outbox cleanup canceled",
 				"event", "cleanup.canceled", "operation", "cleanup.ensure", "outcome", "canceled", "stage", stage, "err", err,
 			)
@@ -198,7 +208,7 @@ func (m *CleanupMaintainer) Ensure(ctx context.Context) (result CleanupResult, e
 		return CleanupResult{}, nil
 	}
 	defer func() {
-		releaseErr = releaseNamedLock(ctx, conn, lockName)
+		releaseErr := releaseNamedLock(ctx, conn, lockName)
 		if releaseErr != nil {
 			if err != nil {
 				stage = maintenanceStageOperationAndRelease
@@ -248,29 +258,27 @@ func (m *CleanupMaintainer) lockName(ctx context.Context, conn *sql.Conn) (strin
 	return defaultNamedLockName(defaultCleanupLockPrefix, schema, table), nil
 }
 
-// cleanupCanceled reports whether the pass ended only because the caller canceled ctx.
-// Canceling a running statement closes its connection, and the server then frees the lock itself.
-func cleanupCanceled(ctx context.Context, err, releaseErr error) bool {
-	if !errors.Is(ctx.Err(), context.Canceled) || !errors.Is(err, context.Canceled) {
-		return false
+// endedByCancel reports whether err is a cancellation with no other failure joined to it.
+// The first joined error is the operation, the rest come from the ROLLBACK and lock release after it.
+// Canceling a running statement closes its connection, so these can fail too. The server then frees the lock itself.
+func endedByCancel(err error) bool {
+	var joined interface{ Unwrap() []error }
+	if !errors.As(err, &joined) {
+		return errors.Is(err, context.Canceled)
+	}
+	causes := joined.Unwrap()
+	for _, cause := range causes[1:] {
+		if !errors.Is(cause, context.Canceled) && !errors.Is(cause, driver.ErrBadConn) && !errors.Is(cause, sql.ErrConnDone) {
+			return false
+		}
 	}
 
-	return releaseErr == nil || errors.Is(releaseErr, driver.ErrBadConn) || errors.Is(releaseErr, sql.ErrConnDone)
+	return endedByCancel(causes[0])
 }
 
+// cleanup runs one batch on conn. The caller validates opts and sets Limit.
 func (s *Store) cleanup(ctx context.Context, conn *sql.Conn, opts CleanupOptions) (CleanupResult, error) {
-	if opts.Before.IsZero() {
-		return CleanupResult{}, ErrCleanupBeforeRequired
-	}
-	limit := opts.Limit
-	if limit == 0 {
-		limit = defaultCleanupLimit
-	}
-	if limit < 0 {
-		return CleanupResult{}, ErrCleanupLimitInvalid
-	}
-
-	remaining := limit
+	remaining := opts.Limit
 	processed, err := s.cleanupByStatus(ctx, conn, outbox.StatusProcessed, "processed_at", opts.Before, remaining)
 	if err != nil {
 		return CleanupResult{}, err
@@ -340,6 +348,7 @@ func execReadCommitted(ctx context.Context, conn *sql.Conn, query string, args .
 	// A statement that did not start has not used the level. ROLLBACK resets it for the next user of conn.
 	if _, rollbackErr := conn.ExecContext(ctx, "ROLLBACK"); rollbackErr != nil {
 		discardConnection(conn)
+		err = errors.Join(err, fmt.Errorf("rollback: %w", rollbackErr))
 	}
 
 	return nil, err
