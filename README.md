@@ -672,7 +672,8 @@ func main() {
 then optional dead rows use the remaining shared limit. The two DELETEs are separate autocommitted operations,
 so a dead-row failure does not roll back processed deletions. A failed DELETE or `RowsAffected` call contributes
 no count for that statement. With an error, a zero count does not prove that no rows were deleted. The DELETEs run
-in `READ COMMITTED`, so new events do not wait for them.
+in `READ COMMITTED`, so new events do not wait for them. The exception is an insert that reuses the `DedupKey`
+of a row being deleted: it can wait on the unique index until that DELETE ends.
 
 For automation, run the embedded maintainer or the CLI:
 

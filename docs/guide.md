@@ -417,6 +417,8 @@ describe a partial cleanup when an error is returned. Cleanup executes the proce
 uses the remaining shared limit for the optional dead DELETE. These are separate autocommitted operations.
 If dead deletion fails, already confirmed processed deletions remain committed and are returned in
 `result.Processed` with the error. The DELETEs run in `READ COMMITTED`, so new events do not wait for them.
+The exception is an insert that reuses the `DedupKey` of a row being deleted: it can wait on the unique index
+until that DELETE ends.
 
 Each count is recorded only after its DELETE and `RowsAffected` both succeed. If either fails, the result
 does not infer a count for that statement. In particular, zero on an error path is not proof that the
