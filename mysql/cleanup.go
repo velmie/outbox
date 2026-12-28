@@ -3,6 +3,7 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"time"
@@ -146,8 +147,13 @@ func (m *CleanupMaintainer) Ensure(ctx context.Context) (result CleanupResult, e
 	stage := maintenanceStageConnect
 	skipped := false
 	completed := false
+	var releaseErr error
 	defer func() {
 		switch {
+		case cleanupCanceled(ctx, err, releaseErr):
+			m.cfg.Logger.Debug("outbox cleanup canceled",
+				"event", "cleanup.canceled", "operation", "cleanup.ensure", "outcome", "canceled", "stage", stage, "err", err,
+			)
 		case err != nil:
 			m.cfg.Logger.Warn("outbox cleanup failed",
 				"event", "cleanup.failed", "operation", "cleanup.ensure", "outcome", "failed", "stage", stage, "err", err,
@@ -182,7 +188,7 @@ func (m *CleanupMaintainer) Ensure(ctx context.Context) (result CleanupResult, e
 		return CleanupResult{}, nil
 	}
 	defer func() {
-		releaseErr := releaseNamedLock(ctx, conn, m.cfg.LockName)
+		releaseErr = releaseNamedLock(ctx, conn, m.cfg.LockName)
 		if releaseErr != nil {
 			if err != nil {
 				stage = maintenanceStageOperationAndRelease
@@ -218,6 +224,16 @@ func (m *CleanupMaintainer) Ensure(ctx context.Context) (result CleanupResult, e
 			return result, nil
 		}
 	}
+}
+
+// cleanupCanceled reports whether the pass ended only because the caller canceled ctx.
+// Canceling a running statement closes its connection, and the server then frees the lock itself.
+func cleanupCanceled(ctx context.Context, err, releaseErr error) bool {
+	if !errors.Is(ctx.Err(), context.Canceled) || !errors.Is(err, context.Canceled) {
+		return false
+	}
+
+	return releaseErr == nil || errors.Is(releaseErr, driver.ErrBadConn)
 }
 
 func (s *Store) cleanup(ctx context.Context, exec Executor, opts CleanupOptions) (CleanupResult, error) {

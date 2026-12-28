@@ -461,10 +461,10 @@ even after cancellation. Release failure is joined with the primary error, and a
 the connection.
 
 Each `Ensure` still emits one terminal diagnostic: completed after successful work and release, skipped on a
-busy lock, or failed with the original causes. Budget exhaustion emits `cleanup.completed` with outcome
-`succeeded` and reason `budget_exhausted`. It does not mean that all eligible rows were removed. `Run`
-retains its periodic schedule, so the next pass continues cleanup, and reports pass failures through the
-configured logger. `CleanupResult` is the sum for that pass. Call `Ensure` directly to inspect its result
+busy lock, canceled when the caller canceled the context, or failed with the original causes. Budget exhaustion
+emits `cleanup.completed` with outcome `succeeded` and reason `budget_exhausted`. It does not mean that all eligible
+rows were removed. `Run` retains its periodic schedule, so the next pass continues cleanup, and reports pass failures
+through the configured logger. `CleanupResult` is the sum for that pass. Call `Ensure` directly to inspect its result
 and error before running a follow-up statement.
 
 Standalone CLI (cron / CronJob). Supply `OUTBOX_DSN` through the process environment

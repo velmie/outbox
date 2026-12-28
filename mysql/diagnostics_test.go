@@ -71,6 +71,74 @@ func TestMaintenanceTerminalDiagnostics(t *testing.T) {
 	}
 }
 
+func TestCleanupStoppedContextDiagnostics(t *testing.T) {
+	storageErr := errors.New("storage cause")
+	releaseErr := errors.New("release cause")
+	cancelContext := func(t *testing.T) (context.Context, func()) {
+		ctx, cancel := context.WithCancel(t.Context())
+		return ctx, cancel
+	}
+	liveContext := func(t *testing.T) (context.Context, func()) {
+		return t.Context(), func() {}
+	}
+	expireContext := func(t *testing.T) (context.Context, func()) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		t.Cleanup(cancel)
+		return ctx, func() { <-ctx.Done() }
+	}
+	for _, tc := range []struct {
+		name              string
+		context           func(*testing.T) (context.Context, func())
+		opErr, releaseErr error
+		event             string
+	}{
+		{name: "canceled", context: cancelContext, event: "cleanup.canceled"},
+		{name: "canceled with closed connection", context: cancelContext, releaseErr: driver.ErrBadConn, event: "cleanup.canceled"},
+		{name: "canceled with release failure", context: cancelContext, releaseErr: releaseErr, event: "cleanup.failed"},
+		{name: "storage failure before cancellation", context: cancelContext, opErr: storageErr, event: "cleanup.failed"},
+		{name: "canceled by a dependency", context: liveContext, opErr: context.Canceled, event: "cleanup.failed"},
+		{name: "deadline exceeded", context: expireContext, event: "cleanup.failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, stop := tc.context(t)
+			logger := &maintenanceLogger{}
+			db := sql.OpenDB(maintenanceConnector{
+				releaseErr: tc.releaseErr,
+				exec: func(ctx context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
+					stop()
+					if tc.opErr != nil {
+						return nil, tc.opErr
+					}
+					return nil, ctx.Err()
+				},
+			})
+			defer db.Close()
+			m, err := mysql.NewCleanupMaintainer(db, mysql.CleanupMaintainerConfig{Retention: time.Hour, Logger: logger})
+			require.NoError(t, err)
+			_, err = m.Ensure(ctx)
+			require.Error(t, err)
+			require.Equal(t, []string{tc.event}, maintenanceEvents(logger))
+			require.Equal(t, map[string]string{"cleanup.canceled": "debug", "cleanup.failed": "warn"}[tc.event], logger.events[0]["level"])
+			require.Same(t, err, logger.events[0]["err"])
+		})
+	}
+
+	t.Run("canceled before connecting", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		logger := &maintenanceLogger{}
+		db := sql.OpenDB(maintenanceConnector{})
+		defer db.Close()
+		m, err := mysql.NewCleanupMaintainer(db, mysql.CleanupMaintainerConfig{Retention: time.Hour, Logger: logger})
+		require.NoError(t, err)
+		_, err = m.Ensure(ctx)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, []string{"cleanup.canceled"}, maintenanceEvents(logger))
+		require.Equal(t, "canceled", logger.events[0]["outcome"])
+		require.Equal(t, "connect", logger.events[0]["stage"])
+	})
+}
+
 func TestPartitionExpansionDiagnosticsWithReleaseFailure(t *testing.T) {
 	releaseErr := errors.New("release cause")
 	ddlErr := errors.New("ddl cause")
@@ -157,12 +225,12 @@ type maintenanceLogger struct {
 	afterRecord func()
 }
 
-func (l *maintenanceLogger) Debug(_ string, args ...any) { l.record(args) }
-func (l *maintenanceLogger) Info(_ string, args ...any)  { l.record(args) }
-func (l *maintenanceLogger) Warn(_ string, args ...any)  { l.record(args) }
-func (l *maintenanceLogger) Error(_ string, args ...any) { l.record(args) }
-func (l *maintenanceLogger) record(args []any) {
-	fields := map[string]any{}
+func (l *maintenanceLogger) Debug(_ string, args ...any) { l.record("debug", args) }
+func (l *maintenanceLogger) Info(_ string, args ...any)  { l.record("info", args) }
+func (l *maintenanceLogger) Warn(_ string, args ...any)  { l.record("warn", args) }
+func (l *maintenanceLogger) Error(_ string, args ...any) { l.record("error", args) }
+func (l *maintenanceLogger) record(level string, args []any) {
+	fields := map[string]any{"level": level}
 	for i := 0; i+1 < len(args); i += 2 {
 		fields[args[i].(string)] = args[i+1]
 	}

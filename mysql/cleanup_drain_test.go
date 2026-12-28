@@ -171,7 +171,7 @@ func TestCleanupMaintainerDrainBudgetAndCallerCancellation(t *testing.T) {
 				if parentStops {
 					require.ErrorIs(t, err, context.Canceled)
 					require.EqualValues(t, 2, result.Processed)
-					require.Equal(t, "cleanup.failed", logger.events[0]["event"])
+					require.Equal(t, "cleanup.canceled", logger.events[0]["event"])
 					require.Same(t, err, logger.events[0]["err"])
 				} else {
 					require.NoError(t, err)
