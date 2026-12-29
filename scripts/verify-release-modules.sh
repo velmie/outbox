@@ -2,7 +2,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="v0.7.0"
+# The core module is already published at this version and comes from the upstream proxy.
+CORE_VERSION="v0.7.0"
+VERSION="v0.8.0"
 
 for command in go git tar zip; do
   if ! command -v "${command}" >/dev/null 2>&1; then
@@ -79,7 +81,6 @@ create_proxy_version() {
   printf '%s\n' "${version}" >"${proxy_version_dir}/list"
 }
 
-create_proxy_version "github.com/velmie/outbox" "." "${VERSION}"
 create_proxy_version "github.com/velmie/outbox/mysql" "mysql" "${VERSION}"
 create_proxy_version "github.com/velmie/outbox/cmd" "cmd" "${VERSION}"
 create_proxy_version "github.com/velmie/outbox/oteloutbox" "oteloutbox" "v0.1.0"
@@ -108,7 +109,6 @@ release_env=(
 )
 
 for module_path in \
-  "github.com/velmie/outbox@${VERSION}" \
   "github.com/velmie/outbox/mysql@${VERSION}" \
   "github.com/velmie/outbox/cmd@${VERSION}" \
   "github.com/velmie/outbox/oteloutbox@v0.1.0"; do
@@ -137,8 +137,8 @@ done
 mysql_graph="$(cd "${ROOT_DIR}/mysql" && env "${release_env[@]}" go list -m -f '{{.Path}} {{.Version}}' all)"
 cmd_graph="$(cd "${ROOT_DIR}/cmd" && env "${release_env[@]}" go list -m -f '{{.Path}} {{.Version}}' all)"
 
-grep -Fxq "github.com/velmie/outbox ${VERSION}" <<<"${mysql_graph}"
-grep -Fxq "github.com/velmie/outbox ${VERSION}" <<<"${cmd_graph}"
+grep -Fxq "github.com/velmie/outbox ${CORE_VERSION}" <<<"${mysql_graph}"
+grep -Fxq "github.com/velmie/outbox ${CORE_VERSION}" <<<"${cmd_graph}"
 grep -Fxq "github.com/velmie/outbox/mysql ${VERSION}" <<<"${cmd_graph}"
 
 if grep -Eq '^[[:space:]]*replace([[:space:]]|$)' \

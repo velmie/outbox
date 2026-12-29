@@ -953,7 +953,7 @@ done
 ```
 
 The complete gate requires Go 1.26.11, Git, tar, zip, Docker, golangci-lint 2.12.2, govulncheck 1.7.0, and Trivy 0.74.0.
-Run `./scripts/verify.sh` for the library, commands, and delivery example. It verifies the v0.7.0 candidate module
+Run `./scripts/verify.sh` for the library, commands, and delivery example. It verifies the v0.8.0 candidate module
 graph without `go.work`, then runs integration tests, `govulncheck`, and Trivy.
 
 ## License

@@ -20,4 +20,4 @@ pass continues. A partition pass can report that a partition already
 exists, and the next pass continues. To keep one lock during the update, set the previous name explicitly:
 `outbox:cleanup:<table>` or `outbox:partitions:<table>`.
 
-The command modules are released after the MySQL module.
+Release versions are `mysql/v0.8.0` and `cmd/v0.8.0`. The core module stays at v0.7.0.

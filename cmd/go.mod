@@ -7,7 +7,7 @@ require (
 	github.com/moby/moby/api v1.55.0
 	github.com/testcontainers/testcontainers-go v0.44.0
 	github.com/velmie/outbox v0.7.0
-	github.com/velmie/outbox/mysql v0.7.0
+	github.com/velmie/outbox/mysql v0.8.0
 )
 
 require (
