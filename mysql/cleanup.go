@@ -3,7 +3,6 @@ package mysql
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"time"
@@ -29,8 +28,8 @@ type CleanupOptions struct {
 
 // CleanupResult reports confirmed row deletions from Cleanup or an entire Ensure pass.
 // The result may be partial when either method returns an error.
-// A count is included only after both DELETE and RowsAffected succeed.
-// A zero count with an error does not prove that no rows were deleted.
+// A count is included only after its transaction commits.
+// When COMMIT itself fails, a zero count does not prove that no rows were deleted.
 type CleanupResult struct {
 	Processed int64
 	Dead      int64
@@ -72,28 +71,12 @@ type CleanupMaintainer struct {
 }
 
 // Cleanup removes processed rows (and optionally dead rows) older than opts.Before.
-// It executes processed and dead DELETEs as separate autocommitted operations,
-// in that order, sharing opts.Limit. Both run in READ COMMITTED and do not block new events,
-// except that an insert that reuses the DedupKey of a row being deleted can wait for the DELETE.
-// On error, the result retains counts confirmed by earlier successful DELETEs.
+// It executes processed and dead DELETEs as separate transactions, in that order,
+// sharing opts.Limit. Both run in READ COMMITTED and do not block new events, except
+// that an insert that reuses the DedupKey of a row being deleted can wait for the DELETE.
+// On error, the result retains counts confirmed by earlier successful transactions.
 func (s *Store) Cleanup(ctx context.Context, opts CleanupOptions) (CleanupResult, error) {
-	if opts.Before.IsZero() {
-		return CleanupResult{}, ErrCleanupBeforeRequired
-	}
-	if opts.Limit < 0 {
-		return CleanupResult{}, ErrCleanupLimitInvalid
-	}
-	if opts.Limit == 0 {
-		opts.Limit = defaultCleanupLimit
-	}
-
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return CleanupResult{}, fmt.Errorf("outbox mysql: cleanup conn failed: %w", err)
-	}
-	defer conn.Close()
-
-	return s.cleanup(ctx, conn, opts)
+	return s.cleanup(ctx, s.db, opts)
 }
 
 // NewCleanupMaintainer creates a new cleanup maintainer with defaults applied.
@@ -166,7 +149,7 @@ func (m *CleanupMaintainer) Ensure(ctx context.Context) (result CleanupResult, e
 	completed := false
 	defer func() {
 		switch {
-		case errors.Is(ctx.Err(), context.Canceled) && endedByCancel(err):
+		case errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled):
 			m.cfg.Logger.Debug("outbox cleanup canceled",
 				"event", "cleanup.canceled", "operation", "cleanup.ensure", "outcome", "canceled", "stage", stage, "err", err,
 			)
@@ -208,6 +191,13 @@ func (m *CleanupMaintainer) Ensure(ctx context.Context) (result CleanupResult, e
 		return CleanupResult{}, nil
 	}
 	defer func() {
+		if ctx.Err() != nil {
+			// database/sql can still be rolling back in the background. The connection closes after that,
+			// and MySQL releases the lock.
+			discardConnection(conn)
+
+			return
+		}
 		releaseErr := releaseNamedLock(ctx, conn, lockName)
 		if releaseErr != nil {
 			if err != nil {
@@ -258,28 +248,25 @@ func (m *CleanupMaintainer) lockName(ctx context.Context, conn *sql.Conn) (strin
 	return defaultNamedLockName(defaultCleanupLockPrefix, schema, table), nil
 }
 
-// endedByCancel reports whether err is a cancellation with no other failure joined to it.
-// The first joined error is the operation, the rest come from the ROLLBACK and lock release after it.
-// Canceling a running statement closes its connection, so these can fail too. The server then frees the lock itself.
-func endedByCancel(err error) bool {
-	var joined interface{ Unwrap() []error }
-	if !errors.As(err, &joined) {
-		return errors.Is(err, context.Canceled)
-	}
-	causes := joined.Unwrap()
-	for _, cause := range causes[1:] {
-		if !errors.Is(cause, context.Canceled) && !errors.Is(cause, driver.ErrBadConn) && !errors.Is(cause, sql.ErrConnDone) {
-			return false
-		}
-	}
-
-	return endedByCancel(causes[0])
+// txBeginner is the pool or the connection that holds the advisory lock.
+type txBeginner interface {
+	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
 }
 
-// cleanup runs one batch on conn. The caller validates opts and sets Limit.
-func (s *Store) cleanup(ctx context.Context, conn *sql.Conn, opts CleanupOptions) (CleanupResult, error) {
-	remaining := opts.Limit
-	processed, err := s.cleanupByStatus(ctx, conn, outbox.StatusProcessed, "processed_at", opts.Before, remaining)
+func (s *Store) cleanup(ctx context.Context, db txBeginner, opts CleanupOptions) (CleanupResult, error) {
+	if opts.Before.IsZero() {
+		return CleanupResult{}, ErrCleanupBeforeRequired
+	}
+	limit := opts.Limit
+	if limit == 0 {
+		limit = defaultCleanupLimit
+	}
+	if limit < 0 {
+		return CleanupResult{}, ErrCleanupLimitInvalid
+	}
+
+	remaining := limit
+	processed, err := s.cleanupByStatus(ctx, db, outbox.StatusProcessed, "processed_at", opts.Before, remaining)
 	if err != nil {
 		return CleanupResult{}, err
 	}
@@ -287,7 +274,7 @@ func (s *Store) cleanup(ctx context.Context, conn *sql.Conn, opts CleanupOptions
 
 	var dead int64
 	if opts.IncludeDead && remaining > 0 {
-		dead, err = s.cleanupByStatus(ctx, conn, outbox.StatusDead, "updated_at", opts.Before, remaining)
+		dead, err = s.cleanupByStatus(ctx, db, outbox.StatusDead, "updated_at", opts.Before, remaining)
 		if err != nil {
 			return CleanupResult{Processed: processed}, err
 		}
@@ -298,7 +285,7 @@ func (s *Store) cleanup(ctx context.Context, conn *sql.Conn, opts CleanupOptions
 
 func (s *Store) cleanupByStatus(
 	ctx context.Context,
-	conn *sql.Conn,
+	db txBeginner,
 	status outbox.Status,
 	tsColumn string,
 	before time.Time,
@@ -312,9 +299,10 @@ func (s *Store) cleanupByStatus(
 	if s.cfg.AggregateType != "" {
 		scope = aggregateScopePredicate
 	}
+	// Without ORDER BY MySQL reads expired rows in the order of the index it uses and does not sort them.
 	// #nosec G201 -- table and column names are internal and sanitized.
 	query := fmt.Sprintf(
-		"DELETE FROM %s WHERE status = ? AND %s IS NOT NULL AND %s <= ?%s ORDER BY id LIMIT ?",
+		"DELETE FROM %s WHERE status = ? AND %s IS NOT NULL AND %s <= ?%s LIMIT ?",
 		s.table,
 		tsColumn,
 		tsColumn,
@@ -322,7 +310,15 @@ func (s *Store) cleanupByStatus(
 	)
 	args := s.scopeArgs([]any{status, before})
 	args = append(args, limit)
-	res, err := execReadCommitted(ctx, conn, query, args...)
+
+	// READ COMMITTED does not lock the rows that stay or the index gap that receives new rows.
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return 0, fmt.Errorf("outbox mysql: cleanup begin failed: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, fmt.Errorf("outbox mysql: cleanup delete failed: %w", err)
 	}
@@ -330,26 +326,13 @@ func (s *Store) cleanupByStatus(
 	if err != nil {
 		return 0, fmt.Errorf("outbox mysql: cleanup rows failed: %w", err)
 	}
+	if err := tx.Commit(); err != nil {
+		if errors.Is(err, sql.ErrTxDone) {
+			err = ctx.Err() // database/sql has rolled back because ctx ended
+		}
+
+		return 0, fmt.Errorf("outbox mysql: cleanup commit failed: %w", err)
+	}
 
 	return affected, nil
-}
-
-// execReadCommitted runs one autocommitted statement in READ COMMITTED, so that it does not keep locks
-// on the rows it reads and leaves in place, or on the index gap that receives new rows.
-func execReadCommitted(ctx context.Context, conn *sql.Conn, query string, args ...any) (sql.Result, error) {
-	// The level applies to the next transaction only, which is the statement below.
-	if _, err := conn.ExecContext(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
-		return nil, fmt.Errorf("set isolation level: %w", err)
-	}
-	res, err := conn.ExecContext(ctx, query, args...)
-	if err == nil {
-		return res, nil
-	}
-	// A statement that did not start has not used the level. ROLLBACK resets it for the next user of conn.
-	if _, rollbackErr := conn.ExecContext(ctx, "ROLLBACK"); rollbackErr != nil {
-		discardConnection(conn)
-		err = errors.Join(err, fmt.Errorf("rollback: %w", rollbackErr))
-	}
-
-	return nil, err
 }

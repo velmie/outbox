@@ -154,3 +154,92 @@ func countPendingInTx(t *testing.T, ctx context.Context, tx *sql.Tx) int {
 
 	return count
 }
+
+func TestCleanupCountsOnlyCommittedRowsIntegration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test disabled in short mode")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	container, db := startMySQLContainer(t, ctx)
+	t.Cleanup(func() { _ = db.Close(); _ = container.Terminate(context.Background()) })
+	setupSchema(t, ctx, db)
+	store, err := mysql.NewStore(db)
+	require.NoError(t, err)
+	old := time.Now().UTC().Add(-2 * time.Hour)
+	addExpired := func(t *testing.T) outbox.ID {
+		_, err := db.ExecContext(ctx, "DELETE FROM outbox")
+		require.NoError(t, err)
+		insertEntries(t, ctx, db, store, []outbox.Entry{
+			validIntegrationEntry("expired"), validIntegrationEntry("expired"), validIntegrationEntry("expired"),
+		})
+		ids, err := fetchAllRecords(ctx, db)
+		require.NoError(t, err)
+		for _, id := range ids {
+			setStatus(t, ctx, db, id, outbox.StatusProcessed, &old, &old)
+		}
+
+		return ids[2]
+	}
+
+	t.Run("autocommit is off", func(t *testing.T) {
+		addExpired(t)
+		db.SetMaxOpenConns(1)
+		defer db.SetMaxOpenConns(0)
+		_, err := db.ExecContext(ctx, "SET SESSION autocommit = 0")
+		require.NoError(t, err)
+		maintainer, err := mysql.NewCleanupMaintainer(db, mysql.CleanupMaintainerConfig{
+			Retention: time.Hour, Limit: 2, DrainTimeout: time.Minute,
+		})
+		require.NoError(t, err)
+		result, err := maintainer.Ensure(ctx)
+		require.NoError(t, err)
+		require.Equal(t, mysql.CleanupResult{Processed: 3}, result)
+		_, err = db.ExecContext(ctx, "ROLLBACK")
+		require.NoError(t, err)
+		_, err = db.ExecContext(ctx, "SET SESSION autocommit = 1")
+		require.NoError(t, err)
+		require.Zero(t, countByStatus(t, ctx, db, outbox.StatusProcessed))
+	})
+
+	t.Run("canceled during DELETE", func(t *testing.T) {
+		locked := addExpired(t)
+		blocker, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer func() { _ = blocker.Rollback() }()
+		var id outbox.ID
+		require.NoError(t, blocker.QueryRowContext(ctx, "SELECT id FROM outbox WHERE id = ? FOR UPDATE", locked).Scan(&id))
+
+		logger := &maintenanceLogger{}
+		maintainer, err := mysql.NewCleanupMaintainer(db, mysql.CleanupMaintainerConfig{Retention: time.Hour, Logger: logger})
+		require.NoError(t, err)
+		ensureCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		var result mysql.CleanupResult
+		done := make(chan error, 1)
+		go func() {
+			var ensureErr error
+			result, ensureErr = maintainer.Ensure(ensureCtx)
+			done <- ensureErr
+		}()
+		count := func(query string) (n int) {
+			require.NoError(t, db.QueryRowContext(ctx, query).Scan(&n))
+
+			return n
+		}
+		require.Eventually(t, func() bool {
+			return count("SELECT COUNT(*) FROM performance_schema.data_lock_waits") > 0
+		}, 10*time.Second, 10*time.Millisecond)
+		stop()
+		require.ErrorIs(t, waitForEnsure(t, done), context.Canceled)
+		require.Equal(t, mysql.CleanupResult{}, result)
+		require.Equal(t, []string{"cleanup.canceled"}, maintenanceEvents(logger))
+
+		// The server finishes the statement after its client has left, then rolls it back.
+		require.NoError(t, blocker.Rollback())
+		require.Eventually(t, func() bool {
+			return count("SELECT COUNT(*) FROM information_schema.innodb_trx") == 0
+		}, 10*time.Second, 200*time.Millisecond)
+		require.Equal(t, 3, countByStatus(t, ctx, db, outbox.StatusProcessed))
+	})
+}

@@ -299,55 +299,6 @@ func TestCleanupMaintainersWithDifferentLocksIntegration(t *testing.T) {
 	}
 }
 
-func TestCleanupMaintainerCanceledDuringDeleteIntegration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("integration test disabled in short mode")
-	}
-
-	ctx := context.Background()
-	container, db := startMySQLContainer(t, ctx)
-	t.Cleanup(func() {
-		_ = db.Close()
-		_ = container.Terminate(ctx)
-	})
-
-	setupSchema(t, ctx, db)
-	store, err := mysql.NewStore(db)
-	require.NoError(t, err)
-	insertEntries(t, ctx, db, store, []outbox.Entry{validIntegrationEntry("cleanup")})
-	ids, err := fetchAllRecords(ctx, db)
-	require.NoError(t, err)
-	old := time.Now().UTC().Add(-2 * time.Hour)
-	setStatus(t, ctx, db, ids[0], outbox.StatusProcessed, &old, &old)
-
-	blocker, err := db.BeginTx(ctx, nil)
-	require.NoError(t, err)
-	defer func() { _ = blocker.Rollback() }()
-	var id outbox.ID
-	require.NoError(t, blocker.QueryRowContext(ctx, "SELECT id FROM outbox WHERE id = ? FOR UPDATE", ids[0]).Scan(&id))
-
-	logger := &maintenanceLogger{}
-	maintainer, err := mysql.NewCleanupMaintainer(db, mysql.CleanupMaintainerConfig{Retention: time.Hour, Logger: logger})
-	require.NoError(t, err)
-	ensureCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	ensureDone := make(chan error, 1)
-	go func() {
-		_, ensureErr := maintainer.Ensure(ensureCtx)
-		ensureDone <- ensureErr
-	}()
-	require.Eventually(t, func() bool {
-		var waits int
-		err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM performance_schema.data_lock_waits").Scan(&waits)
-
-		return err == nil && waits > 0
-	}, 10*time.Second, 10*time.Millisecond)
-	cancel()
-
-	require.ErrorIs(t, waitForEnsure(t, ensureDone), context.Canceled)
-	require.Equal(t, []string{"cleanup.canceled"}, maintenanceEvents(logger))
-}
-
 type namedLockBarrierClock struct {
 	now        time.Time
 	reached    chan struct{}
@@ -412,7 +363,8 @@ func requireNamedLockOwnedByAnotherSession(t *testing.T, ctx context.Context, ob
 func requireCanAcquireNamedLock(t *testing.T, ctx context.Context, observer *sql.Conn, name string) {
 	t.Helper()
 	var acquired sql.NullInt64
-	require.NoError(t, observer.QueryRowContext(ctx, "SELECT GET_LOCK(?, 0)", name).Scan(&acquired))
+	// MySQL releases the lock of a closed connection a moment after the client has closed it.
+	require.NoError(t, observer.QueryRowContext(ctx, "SELECT GET_LOCK(?, 5)", name).Scan(&acquired))
 	require.True(t, acquired.Valid)
 	require.EqualValues(t, 1, acquired.Int64, "named lock remained held after Ensure returned")
 

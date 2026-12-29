@@ -414,14 +414,14 @@ _ = result
 
 Always inspect `result` together with `err`. `Processed` and `Dead` contain only confirmed counts and may
 describe a partial cleanup when an error is returned. Cleanup executes the processed DELETE first and
-uses the remaining shared limit for the optional dead DELETE. These are separate autocommitted operations.
+uses the remaining shared limit for the optional dead DELETE. These are separate transactions.
 If dead deletion fails, already confirmed processed deletions remain committed and are returned in
 `result.Processed` with the error. The DELETEs run in `READ COMMITTED`, so new events do not wait for them.
 The exception is an insert that reuses the `DedupKey` of a row being deleted: it can wait on the unique index
 until that DELETE ends.
 
-Each count is recorded only after its DELETE and `RowsAffected` both succeed. If either fails, the result
-does not infer a count for that statement. In particular, zero on an error path is not proof that the
+Each count is recorded only after its transaction commits. A failed or canceled DELETE is rolled back and has
+no count. When COMMIT itself fails, its outcome is unknown, so zero on that error path is not proof that the
 statement deleted nothing. The original cause remains available through the error chain. `CleanupMaintainer.Ensure`
 also preserves confirmed counts when its later advisory lock release fails.
 
@@ -454,13 +454,15 @@ The budget starts at entry to `Ensure`. After taking the lock, the first batch a
 batch, the pass continues only while the budget has not elapsed. The budget never cancels a running batch.
 Exhaustion returns confirmed totals with a nil error. Cleanup work can exceed the budget by one batch;
 connection acquisition and lock release can add time outside that bound. Caller cancellation or deadline
-expiry still interrupts database operations and returns an error with confirmed deletion counts.
+expiry still interrupts database operations and returns an error with confirmed deletion counts. COMMIT and
+ROLLBACK are the exception: `database/sql` does not interrupt them. Set `readTimeout` in the DSN to limit the wait
+for a database that stopped answering. It must be longer than the slowest DELETE.
 
 One database connection holds the same advisory lock for the entire pass, including the intervals between
 batches. Another maintainer using that lock skips its pass. The retention cutoff is computed once and does
-not move as the pass runs. Lock release always runs and retains its existing separate five-second allowance,
-even after cancellation. Release failure is joined with the primary error, and an unconfirmed release discards
-the connection.
+not move as the pass runs. Lock release has its own five-second allowance. Its failure is joined with the
+primary error, and an unconfirmed release discards the connection. When the context ends during a pass, the
+connection is closed instead, and MySQL releases the lock.
 
 Each `Ensure` still emits one terminal diagnostic: completed after successful work and release, skipped on a
 busy lock, canceled when the caller canceled the context, or failed with the original causes. Budget exhaustion

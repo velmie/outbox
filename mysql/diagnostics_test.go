@@ -73,7 +73,7 @@ func TestMaintenanceTerminalDiagnostics(t *testing.T) {
 
 func TestCleanupStoppedContextDiagnostics(t *testing.T) {
 	storageErr := errors.New("storage cause")
-	rollbackErr := errors.New("reset cause")
+	commitErr := errors.New("commit cause")
 	releaseErr := errors.New("release cause")
 	cancelContext := func(t *testing.T) (context.Context, func()) {
 		ctx, cancel := context.WithCancel(t.Context())
@@ -88,32 +88,26 @@ func TestCleanupStoppedContextDiagnostics(t *testing.T) {
 		return ctx, func() { <-ctx.Done() }
 	}
 	for _, tc := range []struct {
-		name                           string
-		context                        func(*testing.T) (context.Context, func())
-		opErr, rollbackErr, releaseErr error
-		fullBatch                      bool
-		event                          string
-		causes                         []error
+		name                         string
+		context                      func(*testing.T) (context.Context, func())
+		opErr, commitErr, releaseErr error
+		fullBatch                    bool
+		event                        string
+		causes                       []error
 	}{
 		{name: "canceled", context: cancelContext, event: "cleanup.canceled"},
-		{name: "canceled with closed connection", context: cancelContext, rollbackErr: driver.ErrBadConn, event: "cleanup.canceled"},
-		{
-			name: "canceled with rollback failure", context: cancelContext, rollbackErr: rollbackErr,
-			event: "cleanup.failed", causes: []error{context.Canceled, rollbackErr},
-		},
-		{name: "canceled between batches", context: cancelContext, fullBatch: true, event: "cleanup.canceled"},
-		{name: "canceled with release failure", context: cancelContext, fullBatch: true, releaseErr: releaseErr, event: "cleanup.failed"},
+		{name: "canceled before commit", context: cancelContext, fullBatch: true, event: "cleanup.canceled"},
 		{
 			name: "storage failure before cancellation", context: cancelContext, opErr: storageErr,
-			event: "cleanup.failed", causes: []error{storageErr, context.Canceled},
+			event: "cleanup.failed", causes: []error{storageErr},
 		},
 		{
 			name: "closed connection before cancellation", context: cancelContext, opErr: driver.ErrBadConn,
 			event: "cleanup.failed", causes: []error{driver.ErrBadConn},
 		},
 		{
-			name: "storage and rollback failure", context: liveContext, opErr: storageErr, rollbackErr: rollbackErr,
-			event: "cleanup.failed", causes: []error{storageErr, rollbackErr},
+			name: "commit and release failure", context: liveContext, fullBatch: true, commitErr: commitErr, releaseErr: releaseErr,
+			event: "cleanup.failed", causes: []error{commitErr, releaseErr},
 		},
 		{name: "canceled by a dependency", context: liveContext, opErr: context.Canceled, event: "cleanup.failed"},
 		{name: "deadline exceeded", context: expireContext, event: "cleanup.failed"},
@@ -122,8 +116,8 @@ func TestCleanupStoppedContextDiagnostics(t *testing.T) {
 			ctx, stop := tc.context(t)
 			logger := &maintenanceLogger{}
 			db := sql.OpenDB(maintenanceConnector{
-				rollbackErr: tc.rollbackErr,
-				releaseErr:  tc.releaseErr,
+				commitErr:  tc.commitErr,
+				releaseErr: tc.releaseErr,
 				exec: func(ctx context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
 					stop()
 					if tc.fullBatch {
@@ -271,16 +265,17 @@ func (l *maintenanceLogger) record(level string, args []any) {
 type maintenanceConnector struct {
 	exec    func(context.Context, string, []driver.NamedValue) (driver.Result, error)
 	onQuery func(context.Context, string)
-	// control observes SET TRANSACTION and ROLLBACK, exec receives every other statement.
+	// control observes BEGIN, COMMIT and ROLLBACK, exec receives the statements.
 	control func(string)
 	onClose func()
 	// silent makes the statements that contain it wait until their context ends.
 	silent string
 
-	expand                         bool
-	ddlErr                         error
-	busy                           bool
-	opErr, rollbackErr, releaseErr error
+	expand            bool
+	ddlErr            error
+	busy              bool
+	opErr, releaseErr error
+	commitErr         error
 }
 
 func (c maintenanceConnector) Connect(context.Context) (driver.Conn, error) {
@@ -325,18 +320,40 @@ func (c *maintenanceConn) Close() error {
 	return nil
 }
 func (*maintenanceConn) Begin() (driver.Tx, error) { return nil, errors.New("unexpected transaction") }
-func (c *maintenanceConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	if query == "ROLLBACK" && c.rollbackErr != nil {
-		return nil, c.rollbackErr
-	}
+func (c *maintenanceConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	query := "BEGIN " + sql.IsolationLevel(opts.Isolation).String()
 	if err := c.start(ctx, query); err != nil {
 		return nil, err
 	}
-	if strings.HasPrefix(query, "SET TRANSACTION") || query == "ROLLBACK" {
-		if c.control != nil {
-			c.control(query)
-		}
-		return driver.RowsAffected(0), nil
+	c.observe(query)
+	return maintenanceTx{c}, nil
+}
+func (c *maintenanceConn) ResetSession(context.Context) error {
+	if c.closed {
+		return driver.ErrBadConn
+	}
+	return nil
+}
+func (c *maintenanceConn) IsValid() bool { return !c.closed }
+func (c *maintenanceConn) observe(query string) {
+	if c.control != nil {
+		c.control(query)
+	}
+}
+
+type maintenanceTx struct{ conn *maintenanceConn }
+
+func (tx maintenanceTx) Commit() error {
+	tx.conn.observe("COMMIT")
+	return tx.conn.commitErr
+}
+func (tx maintenanceTx) Rollback() error {
+	tx.conn.observe("ROLLBACK")
+	return nil
+}
+func (c *maintenanceConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if err := c.start(ctx, query); err != nil {
+		return nil, err
 	}
 	if c.exec != nil {
 		result, err := c.exec(ctx, query, args)

@@ -43,10 +43,11 @@ func TestStoreCleanupConfirmedResults(t *testing.T) {
 			calls := 0
 			var statements, wantStatements []string
 			for _, current := range tc.steps {
-				wantStatements = append(wantStatements, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED", "DELETE")
-				if current.execErr != nil {
-					wantStatements = append(wantStatements, "ROLLBACK")
+				end := "COMMIT"
+				if current.execErr != nil || current.rowsErr != nil {
+					end = "ROLLBACK"
 				}
+				wantStatements = append(wantStatements, "BEGIN Read Committed", "DELETE", end)
 			}
 			db := sql.OpenDB(maintenanceConnector{
 				control: func(statement string) { statements = append(statements, statement) },
@@ -95,38 +96,26 @@ func TestStoreCleanupValidatesOptionsBeforeConnecting(t *testing.T) {
 	require.ErrorIs(t, err, mysql.ErrCleanupLimitInvalid)
 }
 
-func TestStoreCleanupCanceledBeforeDeleteDiscardsConnection(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	closed := false
-	db := sql.OpenDB(maintenanceConnector{
-		control: func(string) { cancel() },
-		onClose: func() { closed = true },
-		exec: func(context.Context, string, []driver.NamedValue) (driver.Result, error) {
-			return nil, errors.New("unexpected DELETE")
-		},
-	})
-	defer db.Close()
-	store, err := mysql.NewStore(db)
-	require.NoError(t, err)
-	result, err := store.Cleanup(ctx, mysql.CleanupOptions{Before: time.Now(), Limit: 5})
-	require.ErrorIs(t, err, context.Canceled)
-	require.Equal(t, mysql.CleanupResult{}, result)
-	require.True(t, closed)
-}
-
-func TestCleanupMaintainerCountsBatchFinishedBeforeCancellation(t *testing.T) {
+// database/sql rolls back a transaction whose context ended before COMMIT.
+func TestCleanupMaintainerCountsOnlyCommittedBatches(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	calls := 0
+	committed := 0
 	db := sql.OpenDB(maintenanceConnector{
+		control: func(statement string) {
+			if statement == "COMMIT" {
+				committed += 2
+			}
+		},
 		exec: func(context.Context, string, []driver.NamedValue) (driver.Result, error) {
 			calls++
-			cancel()
+			if calls == 2 {
+				cancel()
+			}
 			return driver.RowsAffected(2), nil
 		},
 	})
-	defer db.Close()
 	logger := &maintenanceLogger{}
 	maintainer, err := mysql.NewCleanupMaintainer(db, mysql.CleanupMaintainerConfig{
 		Retention: time.Hour, Limit: 2, DrainTimeout: time.Minute, Logger: logger,
@@ -134,7 +123,9 @@ func TestCleanupMaintainerCountsBatchFinishedBeforeCancellation(t *testing.T) {
 	require.NoError(t, err)
 	result, err := maintainer.Ensure(ctx)
 	require.ErrorIs(t, err, context.Canceled)
-	require.Equal(t, 1, calls)
+	require.NoError(t, db.Close())
+	require.Equal(t, 2, calls)
+	require.Equal(t, 2, committed)
 	require.Equal(t, mysql.CleanupResult{Processed: 2}, result)
 	require.Equal(t, []string{"cleanup.canceled"}, maintenanceEvents(logger))
 }
@@ -143,14 +134,12 @@ func TestCleanupMaintainerStopsWhileDatabaseIsSilent(t *testing.T) {
 	const wait = time.Minute
 	for _, tc := range []struct {
 		statement string
-		deleteErr error
 		elapsed   time.Duration
 		canceled  string
 	}{
 		{statement: "GET_LOCK", elapsed: wait, canceled: "cleanup.canceled"},
-		{statement: "SET TRANSACTION", elapsed: wait, canceled: "cleanup.canceled"},
+		{statement: "BEGIN", elapsed: wait, canceled: "cleanup.canceled"},
 		{statement: "DELETE", elapsed: wait, canceled: "cleanup.canceled"},
-		{statement: "ROLLBACK", deleteErr: errors.New("delete cause"), elapsed: wait, canceled: "cleanup.failed"},
 		{statement: "RELEASE_LOCK", elapsed: 5 * time.Second, canceled: "cleanup.failed"},
 	} {
 		for _, deadline := range []bool{false, true} {
@@ -171,7 +160,7 @@ func TestCleanupMaintainerStopsWhileDatabaseIsSilent(t *testing.T) {
 						silent:  tc.statement,
 						onClose: func() { closed = true },
 						exec: func(context.Context, string, []driver.NamedValue) (driver.Result, error) {
-							return driver.RowsAffected(0), tc.deleteErr
+							return driver.RowsAffected(0), nil
 						},
 					})
 					defer db.Close()

@@ -47,7 +47,8 @@ a duplicate failure. Both methods keep their existing signatures and cancellatio
 
 A busy lock still returns nil error, and cleanup still returns a zero result for that skip. Use the
 `skipped` event to distinguish it from a successful pass that had nothing to change. Completion is
-emitted only after checking the advisory lock release.
+emitted only after checking the advisory lock release. If the context ends first, the connection is
+closed instead.
 
 DDL events describe individual operations. Expansion start is not proof of expansion completion.
 A confirmed expansion or DROP remains a useful fact even if later work or lock release fails. For
@@ -67,8 +68,7 @@ as the overall result. Do not infer overall success from the last DDL event.
   `cleanup`, `release_lock`, and `operation_and_release`. Partition stages additionally use
   `resolve_schema`, `inspect`, `plan`, `reorganize`, and `drop` instead of `cleanup`.
 - `operation_and_release` means both the operation and advisory lock release failed. The joined error
-  retains both causes. On `cleanup.canceled` it means that cancellation closed the connection,
-  which frees the lock.
+  retains both causes.
 - `err` is the original error, possibly wrapped or joined, on error events. Its text identifies the failure and
   includes the dependency cause. Error-valued panics remain available through `errors.Is` and `errors.As`.
 
