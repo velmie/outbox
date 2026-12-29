@@ -132,6 +132,173 @@ func TestMaintainersReleaseNamedLockAfterCancellationIntegration(t *testing.T) {
 	})
 }
 
+func TestCleanupMaintainerDefaultLockIntegration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test disabled in short mode")
+	}
+
+	ctx := context.Background()
+	container, db := startMySQLContainer(t, ctx)
+	t.Cleanup(func() {
+		_ = db.Close()
+		_ = container.Terminate(ctx)
+	})
+	setupSchema(t, ctx, db)
+	_, err := db.ExecContext(ctx, "CREATE DATABASE other")
+	require.NoError(t, err)
+	otherSchema, err := mysql.Schema("other.outbox")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, otherSchema)
+	require.NoError(t, err)
+
+	clock := newNamedLockBarrierClock(time.Now().UTC())
+	running, err := mysql.NewCleanupMaintainer(db, mysql.CleanupMaintainerConfig{Retention: time.Hour, Clock: clock})
+	require.NoError(t, err)
+	ensureDone := make(chan error, 1)
+	go func() {
+		_, ensureErr := running.Ensure(ctx)
+		ensureDone <- ensureErr
+	}()
+	defer clock.resume()
+	clock.waitUntilReached(t)
+
+	for table, event := range map[string]string{
+		"outbox":        "cleanup.skipped",
+		"outbox.outbox": "cleanup.skipped",
+		"other.outbox":  "cleanup.completed",
+	} {
+		logger := &maintenanceLogger{}
+		maintainer, err := mysql.NewCleanupMaintainer(db, mysql.CleanupMaintainerConfig{Table: table, Retention: time.Hour, Logger: logger})
+		require.NoError(t, err)
+		_, err = maintainer.Ensure(ctx)
+		require.NoError(t, err)
+		require.Equal(t, []string{event}, maintenanceEvents(logger), table)
+	}
+
+	clock.resume()
+	require.NoError(t, waitForEnsure(t, ensureDone))
+}
+
+func TestMaintainerDefaultLockNamesIntegration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test disabled in short mode")
+	}
+
+	ctx := context.Background()
+	container, db := startMySQLContainer(t, ctx)
+	t.Cleanup(func() {
+		_ = db.Close()
+		_ = container.Terminate(ctx)
+	})
+	base := time.Now().UTC().Truncate(24 * time.Hour)
+	setupPartitionedSchema(t, ctx, db, base)
+	observer, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer observer.Close()
+
+	for lockName, newEnsure := range map[string]func(outbox.Clock) (func() error, error){
+		"outbox:cleanup:outbox.outbox": func(clock outbox.Clock) (func() error, error) {
+			maintainer, err := mysql.NewCleanupMaintainer(db, mysql.CleanupMaintainerConfig{Retention: time.Hour, Clock: clock})
+
+			return func() error { _, err := maintainer.Ensure(ctx); return err }, err
+		},
+		"outbox:partitions:outbox.outbox": func(clock outbox.Clock) (func() error, error) {
+			maintainer, err := mysql.NewPartitionMaintainer(db, mysql.PartitionMaintainerConfig{
+				Table: "outbox", Period: mysql.PartitionDay, Lookahead: time.Hour, Clock: clock,
+			})
+
+			return func() error { return maintainer.Ensure(ctx) }, err
+		},
+	} {
+		t.Run(lockName, func(t *testing.T) {
+			clock := newNamedLockBarrierClock(base.Add(12 * time.Hour))
+			ensure, err := newEnsure(clock)
+			require.NoError(t, err)
+			ensureDone := make(chan error, 1)
+			go func() { ensureDone <- ensure() }()
+			defer clock.resume()
+			clock.waitUntilReached(t)
+			requireNamedLockOwnedByAnotherSession(t, ctx, observer, lockName)
+			clock.resume()
+			require.NoError(t, waitForEnsure(t, ensureDone))
+			requireCanAcquireNamedLock(t, ctx, observer, lockName)
+		})
+	}
+}
+
+func TestCleanupMaintainersWithDifferentLocksIntegration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test disabled in short mode")
+	}
+
+	ctx := context.Background()
+	container, db := startMySQLContainer(t, ctx)
+	t.Cleanup(func() {
+		_ = db.Close()
+		_ = container.Terminate(ctx)
+	})
+	setupSchema(t, ctx, db)
+	store, err := mysql.NewStore(db)
+	require.NoError(t, err)
+	const perStatus = 500
+	entries := make([]outbox.Entry, 4*perStatus)
+	for i := range entries {
+		entries[i] = validIntegrationEntry("cleanup")
+	}
+	insertEntries(t, ctx, db, store, entries)
+	ids, err := fetchAllRecords(ctx, db)
+	require.NoError(t, err)
+	now := time.Now().UTC()
+	old := now.Add(-2 * time.Hour)
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	for i, id := range ids {
+		at := old
+		if i%2 == 1 {
+			at = now
+		}
+		status := outbox.StatusProcessed
+		if i%4 >= 2 {
+			status = outbox.StatusDead
+		}
+		_, err := tx.ExecContext(ctx, "UPDATE outbox SET status = ?, processed_at = ?, updated_at = ? WHERE id = ?", status, at, at, id)
+		require.NoError(t, err)
+	}
+	require.NoError(t, tx.Commit())
+
+	type outcome struct {
+		result mysql.CleanupResult
+		err    error
+	}
+	outcomes := make(chan outcome, 2)
+	start := make(chan struct{})
+	for _, lockName := range []string{"outbox:cleanup:outbox", ""} {
+		maintainer, err := mysql.NewCleanupMaintainer(db, mysql.CleanupMaintainerConfig{
+			Retention: time.Hour, Limit: 10, DrainTimeout: time.Minute, IncludeDead: true, LockName: lockName,
+		})
+		require.NoError(t, err)
+		go func() {
+			<-start
+			result, err := maintainer.Ensure(ctx)
+			outcomes <- outcome{result, err}
+		}()
+	}
+	close(start)
+	first, second := <-outcomes, <-outcomes
+	require.NoError(t, first.err)
+	require.NoError(t, second.err)
+	require.EqualValues(t, perStatus, first.result.Processed+second.result.Processed)
+	require.EqualValues(t, perStatus, first.result.Dead+second.result.Dead)
+
+	remaining, err := fetchAllRecords(ctx, db)
+	require.NoError(t, err)
+	require.Len(t, remaining, 2*perStatus)
+	for i, id := range remaining {
+		require.Equal(t, ids[2*i+1], id)
+	}
+}
+
 type namedLockBarrierClock struct {
 	now        time.Time
 	reached    chan struct{}
@@ -196,7 +363,8 @@ func requireNamedLockOwnedByAnotherSession(t *testing.T, ctx context.Context, ob
 func requireCanAcquireNamedLock(t *testing.T, ctx context.Context, observer *sql.Conn, name string) {
 	t.Helper()
 	var acquired sql.NullInt64
-	require.NoError(t, observer.QueryRowContext(ctx, "SELECT GET_LOCK(?, 0)", name).Scan(&acquired))
+	// MySQL releases the lock of a closed connection a moment after the client has closed it.
+	require.NoError(t, observer.QueryRowContext(ctx, "SELECT GET_LOCK(?, 5)", name).Scan(&acquired))
 	require.True(t, acquired.Valid)
 	require.EqualValues(t, 1, acquired.Int64, "named lock remained held after Ensure returned")
 

@@ -308,8 +308,14 @@ _ = count
 Check the affected records before deciding whether to run the operation again. Requeued deliveries can
 be delivered more than once, with the same ID.
 
-The `outbox-requeue` command runs one batch and prints the affected count. Set `OUTBOX_DSN` through a
-protected environment or secret manager. For example:
+The `outbox-requeue` command runs one batch and prints the affected count. The commands are a separate module,
+`github.com/velmie/outbox/cmd`, and its version can differ from the library version:
+
+```sh
+go install github.com/velmie/outbox/cmd/outbox-requeue@latest
+```
+
+Set `OUTBOX_DSN` through a protected environment or secret manager. For example:
 
 ```sh
 outbox-requeue -table outbox -aggregate-type endpoint-a -event-type delivery -limit 100 -retry-scheduling
@@ -526,8 +532,8 @@ and `INSERT` on the target table/schema. Retention additionally needs `DROP` and
 without `Retention`, those two privileges are not used.
 
 Use one stable lock name for the same operation and table across all instances. `LockName` and `-lock-name` must contain
-1-64 valid UTF-8 characters. The default is `outbox:partitions:<table>`; set a shorter explicit name when a qualified
-table name would make the default too long.
+1-64 valid UTF-8 characters. The default is `outbox:partitions:<schema>.<table>`. When that is over 64 characters, a hash
+replaces `<schema>.<table>`.
 
 Behavior overview:
 
@@ -663,9 +669,11 @@ func main() {
 ```
 
 `Cleanup` returns confirmed deletion counts even when a later step fails. Processed rows are deleted first,
-then optional dead rows use the remaining shared limit. The two DELETEs are separate autocommitted operations,
-so a dead-row failure does not roll back processed deletions. A failed DELETE or `RowsAffected` call contributes
-no count for that statement. With an error, a zero count does not prove that no rows were deleted.
+then optional dead rows use the remaining shared limit. The two DELETEs are separate transactions,
+so a dead-row failure does not roll back processed deletions. A count is confirmed when its transaction commits.
+A failed or canceled DELETE is rolled back and contributes no count. Only when COMMIT itself fails can rows be deleted
+without a count. The DELETEs run in `READ COMMITTED`, so new events do not wait for them. The exception is an insert
+that reuses the `DedupKey` of a row being deleted: it can wait on the unique index until that DELETE ends.
 
 For automation, run the embedded maintainer or the CLI:
 
@@ -743,8 +751,8 @@ go run . \
 ```
 
 Cleanup requires a positive `-retention`. A zero `-limit` uses 10000 rows per batch. The cleanup identity needs
-`SELECT` and `DELETE`, but no DDL privileges. Its default lock name is `outbox:cleanup:<table>` and follows the same
-1-64 character rule as partition maintenance.
+`SELECT` and `DELETE`, but no DDL privileges. Its default lock name is `outbox:cleanup:<schema>.<table>` and follows the
+same rules as partition maintenance.
 
 ## Polling query (MySQL 8.0+)
 
@@ -896,6 +904,7 @@ Reproduce: [docs/benchmarks.md](docs/benchmarks.md).
 The [delivery queue example](examples/delivery/README.md) exercises JetStream admission, MySQL, and HTTP
 delivery against test-owned dependencies.
 
+See [docs/release-v0.8.0.md](docs/release-v0.8.0.md) for the v0.8.0 release notes.
 See [docs/release-v0.7.0.md](docs/release-v0.7.0.md) for the v0.7.0 release notes.
 See [docs/guide.md](docs/guide.md) for architecture, tuning, failure handling, cleanup, and extension notes.
 See [docs/benchmarks.md](docs/benchmarks.md) for the research harness and plotting workflow.

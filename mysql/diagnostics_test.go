@@ -71,6 +71,96 @@ func TestMaintenanceTerminalDiagnostics(t *testing.T) {
 	}
 }
 
+func TestCleanupStoppedContextDiagnostics(t *testing.T) {
+	storageErr := errors.New("storage cause")
+	commitErr := errors.New("commit cause")
+	releaseErr := errors.New("release cause")
+	cancelContext := func(t *testing.T) (context.Context, func()) {
+		ctx, cancel := context.WithCancel(t.Context())
+		return ctx, cancel
+	}
+	liveContext := func(t *testing.T) (context.Context, func()) {
+		return t.Context(), func() {}
+	}
+	expireContext := func(t *testing.T) (context.Context, func()) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		t.Cleanup(cancel)
+		return ctx, func() { <-ctx.Done() }
+	}
+	for _, tc := range []struct {
+		name                         string
+		context                      func(*testing.T) (context.Context, func())
+		opErr, commitErr, releaseErr error
+		fullBatch                    bool
+		event                        string
+		causes                       []error
+	}{
+		{name: "canceled", context: cancelContext, event: "cleanup.canceled"},
+		{name: "canceled before commit", context: cancelContext, fullBatch: true, event: "cleanup.canceled"},
+		{
+			name: "storage failure before cancellation", context: cancelContext, opErr: storageErr,
+			event: "cleanup.failed", causes: []error{storageErr},
+		},
+		{
+			name: "closed connection before cancellation", context: cancelContext, opErr: driver.ErrBadConn,
+			event: "cleanup.failed", causes: []error{driver.ErrBadConn},
+		},
+		{
+			name: "commit and release failure", context: liveContext, fullBatch: true, commitErr: commitErr, releaseErr: releaseErr,
+			event: "cleanup.failed", causes: []error{commitErr, releaseErr},
+		},
+		{name: "canceled by a dependency", context: liveContext, opErr: context.Canceled, event: "cleanup.failed"},
+		{name: "deadline exceeded", context: expireContext, event: "cleanup.failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, stop := tc.context(t)
+			logger := &maintenanceLogger{}
+			db := sql.OpenDB(maintenanceConnector{
+				commitErr:  tc.commitErr,
+				releaseErr: tc.releaseErr,
+				exec: func(ctx context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
+					stop()
+					if tc.fullBatch {
+						return driver.RowsAffected(1), nil
+					}
+					if tc.opErr != nil {
+						return nil, tc.opErr
+					}
+					return nil, ctx.Err()
+				},
+			})
+			defer db.Close()
+			m, err := mysql.NewCleanupMaintainer(db, mysql.CleanupMaintainerConfig{
+				Retention: time.Hour, Limit: 1, DrainTimeout: time.Minute, Logger: logger,
+			})
+			require.NoError(t, err)
+			_, err = m.Ensure(ctx)
+			require.Error(t, err)
+			for _, cause := range tc.causes {
+				require.ErrorIs(t, err, cause)
+			}
+			require.Equal(t, []string{tc.event}, maintenanceEvents(logger))
+			require.Equal(t, map[string]string{"cleanup.canceled": "debug", "cleanup.failed": "warn"}[tc.event], logger.events[0]["level"])
+			require.Same(t, err, logger.events[0]["err"])
+		})
+	}
+
+	t.Run("canceled before connecting", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		logger := &maintenanceLogger{}
+		db := sql.OpenDB(maintenanceConnector{})
+		defer db.Close()
+		m, err := mysql.NewCleanupMaintainer(db, mysql.CleanupMaintainerConfig{Retention: time.Hour, Logger: logger})
+		require.NoError(t, err)
+		_, err = m.Ensure(ctx)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, []string{"cleanup.canceled"}, maintenanceEvents(logger))
+		require.Equal(t, "canceled", logger.events[0]["outcome"])
+		require.Equal(t, "connect", logger.events[0]["stage"])
+	})
+}
+
 func TestPartitionExpansionDiagnosticsWithReleaseFailure(t *testing.T) {
 	releaseErr := errors.New("release cause")
 	ddlErr := errors.New("ddl cause")
@@ -157,12 +247,12 @@ type maintenanceLogger struct {
 	afterRecord func()
 }
 
-func (l *maintenanceLogger) Debug(_ string, args ...any) { l.record(args) }
-func (l *maintenanceLogger) Info(_ string, args ...any)  { l.record(args) }
-func (l *maintenanceLogger) Warn(_ string, args ...any)  { l.record(args) }
-func (l *maintenanceLogger) Error(_ string, args ...any) { l.record(args) }
-func (l *maintenanceLogger) record(args []any) {
-	fields := map[string]any{}
+func (l *maintenanceLogger) Debug(_ string, args ...any) { l.record("debug", args) }
+func (l *maintenanceLogger) Info(_ string, args ...any)  { l.record("info", args) }
+func (l *maintenanceLogger) Warn(_ string, args ...any)  { l.record("warn", args) }
+func (l *maintenanceLogger) Error(_ string, args ...any) { l.record("error", args) }
+func (l *maintenanceLogger) record(level string, args []any) {
+	fields := map[string]any{"level": level}
 	for i := 0; i+1 < len(args); i += 2 {
 		fields[args[i].(string)] = args[i+1]
 	}
@@ -175,15 +265,21 @@ func (l *maintenanceLogger) record(args []any) {
 type maintenanceConnector struct {
 	exec    func(context.Context, string, []driver.NamedValue) (driver.Result, error)
 	onQuery func(context.Context, string)
+	// control observes BEGIN, COMMIT and ROLLBACK, exec receives the statements.
+	control func(string)
+	onClose func()
+	// silent makes the statements that contain it wait until their context ends.
+	silent string
 
 	expand            bool
 	ddlErr            error
 	busy              bool
 	opErr, releaseErr error
+	commitErr         error
 }
 
 func (c maintenanceConnector) Connect(context.Context) (driver.Conn, error) {
-	return &maintenanceConn{c}, nil
+	return &maintenanceConn{maintenanceConnector: c}, nil
 }
 func (c maintenanceConnector) Driver() driver.Driver { return maintenanceDriver{} }
 
@@ -193,16 +289,76 @@ func (maintenanceDriver) Open(string) (driver.Conn, error) {
 	return nil, errors.New("connector required")
 }
 
-type maintenanceConn struct{ maintenanceConnector }
+// maintenanceConn closes itself when a context ends during a statement, like the MySQL driver.
+type maintenanceConn struct {
+	maintenanceConnector
+	closed bool
+}
+
+func (c *maintenanceConn) start(ctx context.Context, query string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.closed {
+		return driver.ErrBadConn
+	}
+	if c.silent != "" && strings.Contains(query, c.silent) {
+		<-ctx.Done()
+		c.closed = true
+		return ctx.Err()
+	}
+	return nil
+}
 
 func (*maintenanceConn) Prepare(string) (driver.Stmt, error) {
 	return nil, errors.New("unexpected prepare")
 }
-func (*maintenanceConn) Close() error              { return nil }
+func (c *maintenanceConn) Close() error {
+	if c.onClose != nil {
+		c.onClose()
+	}
+	return nil
+}
 func (*maintenanceConn) Begin() (driver.Tx, error) { return nil, errors.New("unexpected transaction") }
+func (c *maintenanceConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	query := "BEGIN " + sql.IsolationLevel(opts.Isolation).String()
+	if err := c.start(ctx, query); err != nil {
+		return nil, err
+	}
+	c.observe(query)
+	return maintenanceTx{c}, nil
+}
+func (c *maintenanceConn) ResetSession(context.Context) error {
+	if c.closed {
+		return driver.ErrBadConn
+	}
+	return nil
+}
+func (c *maintenanceConn) IsValid() bool { return !c.closed }
+func (c *maintenanceConn) observe(query string) {
+	if c.control != nil {
+		c.control(query)
+	}
+}
+
+type maintenanceTx struct{ conn *maintenanceConn }
+
+func (tx maintenanceTx) Commit() error {
+	tx.conn.observe("COMMIT")
+	return tx.conn.commitErr
+}
+func (tx maintenanceTx) Rollback() error {
+	tx.conn.observe("ROLLBACK")
+	return nil
+}
 func (c *maintenanceConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if err := c.start(ctx, query); err != nil {
+		return nil, err
+	}
 	if c.exec != nil {
-		return c.exec(ctx, query, args)
+		result, err := c.exec(ctx, query, args)
+		c.closed = err != nil && ctx.Err() != nil
+		return result, err
 	}
 	if c.ddlErr != nil {
 		return nil, c.ddlErr
@@ -213,6 +369,9 @@ func (c *maintenanceConn) ExecContext(ctx context.Context, query string, args []
 	return driver.RowsAffected(0), nil
 }
 func (c *maintenanceConn) QueryContext(ctx context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+	if err := c.start(ctx, q); err != nil {
+		return nil, err
+	}
 	if c.onQuery != nil {
 		c.onQuery(ctx, q)
 	}
@@ -227,6 +386,8 @@ func (c *maintenanceConn) QueryContext(ctx context.Context, q string, _ []driver
 			return nil, c.releaseErr
 		}
 		return &maintenanceRows{values: [][]driver.Value{{int64(1)}}}, nil
+	case strings.Contains(q, "DATABASE()"):
+		return &maintenanceRows{values: [][]driver.Value{{"app"}}}, nil
 	default:
 		if c.opErr != nil {
 			return nil, c.opErr

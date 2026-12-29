@@ -2,16 +2,20 @@ package mysql
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
 
 const (
 	maxNamedLockCharacters  = 64
+	namedLockHashBytes      = 16
 	namedLockCleanupTimeout = 5 * time.Second
 )
 
@@ -27,6 +31,19 @@ func validateNamedLockName(name string) error {
 	}
 
 	return nil
+}
+
+// defaultNamedLockName includes the schema because named locks are shared by the whole server.
+// A name over the MySQL limit keeps the prefix and replaces the rest with its hash.
+// The hash ignores case because MySQL compares lock names without it.
+func defaultNamedLockName(prefix, schema, table string) string {
+	qualified := schema + "." + table
+	if utf8.RuneCountInString(prefix+qualified) <= maxNamedLockCharacters {
+		return prefix + qualified
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(qualified)))
+
+	return prefix + hex.EncodeToString(sum[:namedLockHashBytes])
 }
 
 func tryNamedLock(ctx context.Context, conn *sql.Conn, name string) (bool, error) {

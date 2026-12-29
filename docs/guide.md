@@ -350,8 +350,8 @@ Permissions required:
 - `GET_LOCK` and `RELEASE_LOCK` are built-in MySQL functions and need no additional grant.
 
 Use one stable `LockName` across instances for the same operation and table. It must contain 1-64 valid UTF-8
-characters. The default is `outbox:partitions:<table>`; set a shorter explicit name when a qualified table name would
-make the default too long. A pass is skipped when another session owns the same named lock.
+characters. The default is `outbox:partitions:<schema>.<table>`. When that is over 64 characters, a hash replaces
+`<schema>.<table>`. A pass is skipped when another session owns the same named lock.
 
 Operational note: retention briefly blocks reads and writes while it verifies and drops eligible partitions, so keep
 `CheckEvery` reasonably large (hourly/daily) and batch changes.
@@ -414,12 +414,14 @@ _ = result
 
 Always inspect `result` together with `err`. `Processed` and `Dead` contain only confirmed counts and may
 describe a partial cleanup when an error is returned. Cleanup executes the processed DELETE first and
-uses the remaining shared limit for the optional dead DELETE. These are separate autocommitted operations.
+uses the remaining shared limit for the optional dead DELETE. These are separate transactions.
 If dead deletion fails, already confirmed processed deletions remain committed and are returned in
-`result.Processed` with the error.
+`result.Processed` with the error. The DELETEs run in `READ COMMITTED`, so new events do not wait for them.
+The exception is an insert that reuses the `DedupKey` of a row being deleted: it can wait on the unique index
+until that DELETE ends.
 
-Each count is recorded only after its DELETE and `RowsAffected` both succeed. If either fails, the result
-does not infer a count for that statement. In particular, zero on an error path is not proof that the
+Each count is recorded only after its transaction commits. A failed or canceled DELETE is rolled back and has
+no count. When COMMIT itself fails, its outcome is unknown, so zero on that error path is not proof that the
 statement deleted nothing. The original cause remains available through the error chain. `CleanupMaintainer.Ensure`
 also preserves confirmed counts when its later advisory lock release fails.
 
@@ -452,19 +454,21 @@ The budget starts at entry to `Ensure`. After taking the lock, the first batch a
 batch, the pass continues only while the budget has not elapsed. The budget never cancels a running batch.
 Exhaustion returns confirmed totals with a nil error. Cleanup work can exceed the budget by one batch;
 connection acquisition and lock release can add time outside that bound. Caller cancellation or deadline
-expiry still interrupts database operations and returns an error with confirmed deletion counts.
+expiry still interrupts database operations and returns an error with confirmed deletion counts. COMMIT and
+ROLLBACK are the exception: `database/sql` does not interrupt them. Set `readTimeout` in the DSN to limit the wait
+for a database that stopped answering. It must be longer than the slowest DELETE.
 
 One database connection holds the same advisory lock for the entire pass, including the intervals between
 batches. Another maintainer using that lock skips its pass. The retention cutoff is computed once and does
-not move as the pass runs. Lock release always runs and retains its existing separate five-second allowance,
-even after cancellation. Release failure is joined with the primary error, and an unconfirmed release discards
-the connection.
+not move as the pass runs. Lock release has its own five-second allowance. Its failure is joined with the
+primary error, and an unconfirmed release discards the connection. When the context ends during a pass, the
+connection is closed instead, and MySQL releases the lock.
 
 Each `Ensure` still emits one terminal diagnostic: completed after successful work and release, skipped on a
-busy lock, or failed with the original causes. Budget exhaustion emits `cleanup.completed` with outcome
-`succeeded` and reason `budget_exhausted`. It does not mean that all eligible rows were removed. `Run`
-retains its periodic schedule, so the next pass continues cleanup, and reports pass failures through the
-configured logger. `CleanupResult` is the sum for that pass. Call `Ensure` directly to inspect its result
+busy lock, canceled when the caller canceled the context, or failed with the original causes. Budget exhaustion
+emits `cleanup.completed` with outcome `succeeded` and reason `budget_exhausted`. It does not mean that all eligible
+rows were removed. `Run` retains its periodic schedule, so the next pass continues cleanup, and reports pass failures
+through the configured logger. `CleanupResult` is the sum for that pass. Call `Ensure` directly to inspect its result
 and error before running a follow-up statement.
 
 Standalone CLI (cron / CronJob). Supply `OUTBOX_DSN` through the process environment
@@ -482,9 +486,17 @@ go run . \
 
 Cleanup requires a positive `Retention` or `-retention`. A zero `Limit` or `-limit` uses 10000 rows per batch. The
 cleanup identity needs `SELECT` and `DELETE`, but no DDL privileges. Use one stable 1-64 character lock name across
-instances; the default is `outbox:cleanup:<table>`. A pass is skipped while another session owns that name.
+instances; the default is `outbox:cleanup:<schema>.<table>`, shortened with a hash in the same way. A pass is skipped
+while another session owns that name.
 
-Operational note: batched deletes can still create I/O and undo pressure. For large tables, prefer partitioning or schedule cleanup during off-peak hours. If cleanup becomes slow, consider adding composite indexes for the cutoff columns (for example, `(status, processed_at)` or `(status, updated_at)`).
+Operational note: batched deletes can still create I/O and undo pressure. For large tables, prefer partitioning or schedule cleanup during off-peak hours.
+
+Without an index on the cutoff column, the last batch of a pass reads every retained processed row. If that read becomes
+too long, add an index through a migration, and another one on `(status, updated_at)` when `IncludeDead` is set:
+
+```sql
+ALTER TABLE outbox ADD INDEX idx_status_processed_at (status, processed_at);
+```
 
 The CLI uses the maintainer with its default single-batch behavior. Repeated batches with a pass budget are
 configured through the embedded maintainer.

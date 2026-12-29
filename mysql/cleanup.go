@@ -28,8 +28,8 @@ type CleanupOptions struct {
 
 // CleanupResult reports confirmed row deletions from Cleanup or an entire Ensure pass.
 // The result may be partial when either method returns an error.
-// A count is included only after both DELETE and RowsAffected succeed.
-// A zero count with an error does not prove that no rows were deleted.
+// A count is included only after its transaction commits.
+// When COMMIT itself fails, a zero count does not prove that no rows were deleted.
 type CleanupResult struct {
 	Processed int64
 	Dead      int64
@@ -55,7 +55,8 @@ type CleanupMaintainerConfig struct {
 	DrainTimeout time.Duration
 	// IncludeDead removes dead rows in addition to processed rows.
 	IncludeDead bool
-	// LockName is the 1-to-64-character advisory lock name. Defaults to outbox:cleanup:<table>.
+	// LockName is the 1-to-64-character advisory lock name. Defaults to outbox:cleanup:<schema>.<table>,
+	// with a hash instead of <schema>.<table> when the name would be too long.
 	LockName string
 	// Clock overrides time source (useful for tests).
 	Clock outbox.Clock
@@ -70,9 +71,10 @@ type CleanupMaintainer struct {
 }
 
 // Cleanup removes processed rows (and optionally dead rows) older than opts.Before.
-// It executes processed and dead DELETEs as separate autocommitted operations,
-// in that order, sharing opts.Limit. It does not wrap them in a transaction.
-// On error, the result retains counts confirmed by earlier successful DELETEs.
+// It executes processed and dead DELETEs as separate transactions, in that order,
+// sharing opts.Limit. Both run in READ COMMITTED and do not block new events, except
+// that an insert that reuses the DedupKey of a row being deleted can wait for the DELETE.
+// On error, the result retains counts confirmed by earlier successful transactions.
 func (s *Store) Cleanup(ctx context.Context, opts CleanupOptions) (CleanupResult, error) {
 	return s.cleanup(ctx, s.db, opts)
 }
@@ -109,11 +111,10 @@ func NewCleanupMaintainer(db *sql.DB, cfg CleanupMaintainerConfig) (*CleanupMain
 		return nil, err
 	}
 	cfg.Table = store.table
-	if cfg.LockName == "" {
-		cfg.LockName = defaultCleanupLockPrefix + cfg.Table
-	}
-	if err := validateNamedLockName(cfg.LockName); err != nil {
-		return nil, err
+	if cfg.LockName != "" {
+		if err := validateNamedLockName(cfg.LockName); err != nil {
+			return nil, err
+		}
 	}
 
 	return &CleanupMaintainer{store: store, cfg: cfg}, nil
@@ -148,6 +149,10 @@ func (m *CleanupMaintainer) Ensure(ctx context.Context) (result CleanupResult, e
 	completed := false
 	defer func() {
 		switch {
+		case errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled):
+			m.cfg.Logger.Debug("outbox cleanup canceled",
+				"event", "cleanup.canceled", "operation", "cleanup.ensure", "outcome", "canceled", "stage", stage, "err", err,
+			)
 		case err != nil:
 			m.cfg.Logger.Warn("outbox cleanup failed",
 				"event", "cleanup.failed", "operation", "cleanup.ensure", "outcome", "failed", "stage", stage, "err", err,
@@ -172,7 +177,11 @@ func (m *CleanupMaintainer) Ensure(ctx context.Context) (result CleanupResult, e
 	defer conn.Close()
 
 	stage = maintenanceStageAcquireLock
-	locked, err := tryNamedLock(ctx, conn, m.cfg.LockName)
+	lockName, err := m.lockName(ctx, conn)
+	if err != nil {
+		return CleanupResult{}, err
+	}
+	locked, err := tryNamedLock(ctx, conn, lockName)
 	if err != nil {
 		return CleanupResult{}, err
 	}
@@ -182,7 +191,14 @@ func (m *CleanupMaintainer) Ensure(ctx context.Context) (result CleanupResult, e
 		return CleanupResult{}, nil
 	}
 	defer func() {
-		releaseErr := releaseNamedLock(ctx, conn, m.cfg.LockName)
+		if ctx.Err() != nil {
+			// database/sql can still be rolling back in the background. The connection closes after that,
+			// and MySQL releases the lock.
+			discardConnection(conn)
+
+			return
+		}
+		releaseErr := releaseNamedLock(ctx, conn, lockName)
 		if releaseErr != nil {
 			if err != nil {
 				stage = maintenanceStageOperationAndRelease
@@ -220,7 +236,24 @@ func (m *CleanupMaintainer) Ensure(ctx context.Context) (result CleanupResult, e
 	}
 }
 
-func (s *Store) cleanup(ctx context.Context, exec Executor, opts CleanupOptions) (CleanupResult, error) {
+func (m *CleanupMaintainer) lockName(ctx context.Context, conn *sql.Conn) (string, error) {
+	if m.cfg.LockName != "" {
+		return m.cfg.LockName, nil
+	}
+	schema, table, err := resolveSchemaTable(ctx, conn, m.cfg.Table)
+	if err != nil {
+		return "", err
+	}
+
+	return defaultNamedLockName(defaultCleanupLockPrefix, schema, table), nil
+}
+
+// txBeginner is the pool or the connection that holds the advisory lock.
+type txBeginner interface {
+	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
+}
+
+func (s *Store) cleanup(ctx context.Context, db txBeginner, opts CleanupOptions) (CleanupResult, error) {
 	if opts.Before.IsZero() {
 		return CleanupResult{}, ErrCleanupBeforeRequired
 	}
@@ -233,7 +266,7 @@ func (s *Store) cleanup(ctx context.Context, exec Executor, opts CleanupOptions)
 	}
 
 	remaining := limit
-	processed, err := s.cleanupByStatus(ctx, exec, outbox.StatusProcessed, "processed_at", opts.Before, remaining)
+	processed, err := s.cleanupByStatus(ctx, db, outbox.StatusProcessed, "processed_at", opts.Before, remaining)
 	if err != nil {
 		return CleanupResult{}, err
 	}
@@ -241,7 +274,7 @@ func (s *Store) cleanup(ctx context.Context, exec Executor, opts CleanupOptions)
 
 	var dead int64
 	if opts.IncludeDead && remaining > 0 {
-		dead, err = s.cleanupByStatus(ctx, exec, outbox.StatusDead, "updated_at", opts.Before, remaining)
+		dead, err = s.cleanupByStatus(ctx, db, outbox.StatusDead, "updated_at", opts.Before, remaining)
 		if err != nil {
 			return CleanupResult{Processed: processed}, err
 		}
@@ -252,7 +285,7 @@ func (s *Store) cleanup(ctx context.Context, exec Executor, opts CleanupOptions)
 
 func (s *Store) cleanupByStatus(
 	ctx context.Context,
-	exec Executor,
+	db txBeginner,
 	status outbox.Status,
 	tsColumn string,
 	before time.Time,
@@ -262,13 +295,14 @@ func (s *Store) cleanupByStatus(
 		return 0, nil
 	}
 
-	// #nosec G201 -- table and column names are internal and sanitized.
 	scope := ""
 	if s.cfg.AggregateType != "" {
 		scope = aggregateScopePredicate
 	}
+	// Without ORDER BY MySQL reads expired rows in the order of the index it uses and does not sort them.
+	// #nosec G201 -- table and column names are internal and sanitized.
 	query := fmt.Sprintf(
-		"DELETE FROM %s WHERE status = ? AND %s IS NOT NULL AND %s <= ?%s ORDER BY id LIMIT ?",
+		"DELETE FROM %s WHERE status = ? AND %s IS NOT NULL AND %s <= ?%s LIMIT ?",
 		s.table,
 		tsColumn,
 		tsColumn,
@@ -276,13 +310,28 @@ func (s *Store) cleanupByStatus(
 	)
 	args := s.scopeArgs([]any{status, before})
 	args = append(args, limit)
-	res, err := exec.ExecContext(ctx, query, args...)
+
+	// READ COMMITTED does not lock the rows that stay or the index gap that receives new rows.
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return 0, fmt.Errorf("outbox mysql: cleanup begin failed: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, fmt.Errorf("outbox mysql: cleanup delete failed: %w", err)
 	}
 	affected, err := res.RowsAffected()
 	if err != nil {
 		return 0, fmt.Errorf("outbox mysql: cleanup rows failed: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		if errors.Is(err, sql.ErrTxDone) {
+			err = ctx.Err() // database/sql has rolled back because ctx ended
+		}
+
+		return 0, fmt.Errorf("outbox mysql: cleanup commit failed: %w", err)
 	}
 
 	return affected, nil
